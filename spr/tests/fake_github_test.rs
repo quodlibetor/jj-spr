@@ -26,7 +26,7 @@
  * therefore the answer to "is this fake still telling the truth?".
  */
 
-use std::{cell::RefCell, path::Path, path::PathBuf, process::Command};
+use std::{cell::RefCell, collections::HashMap, path::Path, path::PathBuf, process::Command};
 
 use jj_spr::{
     commands::{
@@ -154,6 +154,11 @@ struct FakeState {
     merge_requirements: Option<MergeRequirements>,
     /// The merge queue the default branch keeps, where a test gives it one.
     merge_queue: Option<MergeQueue>,
+    /// Where a test sets it, the request opening pull requests opens this many
+    /// and then times out: every pull request it was asked for, opened or not,
+    /// is answered with the same error, as the real client answers a batch
+    /// GitHub gave up on.
+    creates_before_a_timeout: Option<usize>,
 }
 
 /// A GitHub that keeps its pull requests and stacks in memory and its branches in
@@ -670,8 +675,10 @@ impl GitHubApi for FakeGitHub {
         }
         self.round_trip().await;
 
-        Ok(new
+        let timeout = self.state.borrow().creates_before_a_timeout;
+        let opened: Vec<Result<u64>> = new
             .iter()
+            .take(timeout.unwrap_or(usize::MAX))
             .map(|pull_request| {
                 self.open_pull_request(
                     pull_request.message,
@@ -680,6 +687,37 @@ impl GitHubApi for FakeGitHub {
                     pull_request.draft,
                 )
             })
+            .collect();
+
+        if timeout.is_some() {
+            return Ok(new
+                .iter()
+                .map(|_| {
+                    Err(Error::new(
+                        "GitHub answered CreatePullRequests with HTTP 502",
+                    ))
+                })
+                .collect());
+        }
+        Ok(opened)
+    }
+
+    async fn get_open_pull_requests_by_head(
+        &self,
+        heads: &[String],
+    ) -> Result<HashMap<String, u64>> {
+        self.round_trip().await;
+        self.state.borrow_mut().reads += 1;
+
+        Ok(self
+            .state
+            .borrow()
+            .pull_requests
+            .iter()
+            .filter(|pull_request| {
+                pull_request.state == PullRequestState::Open && heads.contains(&pull_request.head)
+            })
+            .map(|pull_request| (pull_request.head.clone(), pull_request.number))
             .collect())
     }
 
@@ -2230,6 +2268,39 @@ async fn two_new_changes_with_one_title_get_two_branches() {
         gh.head_of(1),
         "the top should be based on the bottom"
     );
+}
+
+/// A request to open pull requests that GitHub gives up on partway has still
+/// opened the ones it got through, and the run records those rather than
+/// reporting them failed: the next run opens only what is missing, not a
+/// duplicate of everything.
+#[tokio::test]
+async fn pull_requests_github_opened_before_failing_the_request_are_recorded() {
+    let local = Local::new();
+    let config = local.config(BaseStrategy::LinearRebase, StackDisplay::None);
+    let gh = local.github(&config);
+
+    local.stack(&["timeout bottom", "timeout middle", "timeout top"]);
+    gh.state.borrow_mut().creates_before_a_timeout = Some(2);
+    local
+        .diff(&gh, &config)
+        .await
+        .expect_err("the top pull request was never opened");
+
+    gh.state.borrow_mut().creates_before_a_timeout = None;
+    local.diff(&gh, &config).await.expect("the retry");
+
+    let created: Vec<Call> = gh
+        .calls()
+        .into_iter()
+        .filter(|call| matches!(call, Call::Created { .. }))
+        .collect();
+    assert_eq!(
+        created.len(),
+        3,
+        "the retry should open only the pull request the timeout cut off: {created:?}"
+    );
+    assert_eq!(gh.base_of(3), gh.head_of(2));
 }
 
 /// Moving a stacked pull request's base takes it out of its GitHub stack first.

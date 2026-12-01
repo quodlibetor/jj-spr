@@ -1,0 +1,14 @@
+query OpenPullRequestsByHead($owner: String!, $name: String!, $h0: String!, $h1: String!) {
+  repository(owner: $owner, name: $name) {
+    h0: pullRequests(headRefName: $h0, states: [OPEN], first: 1) {
+      nodes {
+        number
+      }
+    }
+    h1: pullRequests(headRefName: $h1, states: [OPEN], first: 1) {
+      nodes {
+        number
+      }
+    }
+  }
+}

@@ -39,6 +39,7 @@
 //! left out as well: they are reached only for a change whose message names
 //! reviewers, so a test that names none never calls them.
 
+use std::collections::HashMap;
 use std::future::Future;
 
 use super::{
@@ -187,6 +188,12 @@ pub trait GitHubApi {
         new: &[NewPullRequest<'_>],
     ) -> impl Future<Output = Result<Vec<Result<u64>>>>;
 
+    /// See [`GitHub::get_open_pull_requests_by_head`].
+    fn get_open_pull_requests_by_head(
+        &self,
+        heads: &[String],
+    ) -> impl Future<Output = Result<HashMap<String, u64>>>;
+
     /// See [`GitHub::update_pull_request`].
     fn update_pull_request(
         &self,
@@ -325,6 +332,13 @@ impl GitHubApi for GitHub {
 
     async fn create_pull_requests(&self, new: &[NewPullRequest<'_>]) -> Result<Vec<Result<u64>>> {
         GitHub::create_pull_requests(self, new).await
+    }
+
+    async fn get_open_pull_requests_by_head(
+        &self,
+        heads: &[String],
+    ) -> Result<HashMap<String, u64>> {
+        GitHub::get_open_pull_requests_by_head(self, heads).await
     }
 
     async fn update_pull_request(&self, number: u64, updates: PullRequestUpdate) -> Result<()> {

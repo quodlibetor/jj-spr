@@ -457,6 +457,65 @@ fn create_pull_requests_mutation_text(count: usize) -> String {
     format!("mutation CreatePullRequests({declarations}) {{\n{fields}}}\n")
 }
 
+/// How many pull requests one `CreatePullRequests` mutation opens.
+///
+/// GitHub executes the fields of a mutation one after another, and opening a
+/// pull request is slow enough that a long run of them outlasts GitHub's
+/// request timeout. A request that times out has still opened the ones it got
+/// through, and says nothing about which, so a batch is kept short enough to
+/// finish well inside the timeout.
+const CREATES_PER_REQUEST: usize = 5;
+
+/// The alias the `index`th branch is looked up under in
+/// [`open_pull_requests_by_head_query_text`].
+fn head_alias(index: usize) -> String {
+    format!("h{index}")
+}
+
+/// A query for the open pull request from each of `count` head branches, each
+/// named by a variable of its own.
+///
+/// Built at run time like [`create_pull_requests_mutation_text`], and checked
+/// against GitHub's schema the same way, through
+/// `src/gql/open_pull_requests_by_head.graphql`.
+fn open_pull_requests_by_head_query_text(count: usize) -> String {
+    let declarations: String = (0..count)
+        .map(|index| format!(", ${}: String!", head_alias(index)))
+        .collect();
+    let fields: String = (0..count)
+        .map(|index| {
+            format!(
+                "    {a}: pullRequests(headRefName: ${a}, states: [OPEN], first: 1) {{\n      nodes {{\n        number\n      }}\n    }}\n",
+                a = head_alias(index)
+            )
+        })
+        .collect();
+
+    format!(
+        "query OpenPullRequestsByHead($owner: String!, $name: String!{declarations}) {{\n  repository(owner: $owner, name: $name) {{\n{fields}  }}\n}}\n"
+    )
+}
+
+/// An error for a GraphQL answer that is not JSON, which is what GitHub sends
+/// when it gives up on a request (a timeout, an outage): enough to tell which
+/// request it was and to hand GitHub's request id to its support.
+fn unreadable_answer(operation: &str, status: u16, request_id: Option<&str>, body: &str) -> String {
+    const SHOWN: usize = 300;
+
+    let body: String = body.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut shown: String = body.chars().take(SHOWN).collect();
+    if shown.len() < body.len() {
+        shown.push('…');
+    }
+    let request_id = request_id
+        .map(|id| format!(", request id {id}"))
+        .unwrap_or_default();
+
+    format!(
+        "GitHub answered {operation} with HTTP {status}{request_id} and a body that is not JSON: {shown}"
+    )
+}
+
 /// "PR #1" or "PRs #1, #2", for an error about reading them.
 fn describe_pull_requests(numbers: &[u64]) -> String {
     let list = numbers
@@ -747,7 +806,16 @@ impl GitHub {
                             std::time::Duration::from_secs(reset.saturating_sub(now))
                         });
 
-                    let value: serde_json::Value = response.json().await?;
+                    let request_id = header("x-github-request-id");
+                    let text = response.text().await?;
+                    let value: serde_json::Value = serde_json::from_str(&text).map_err(|_| {
+                        Error::new(unreadable_answer(
+                            operation_name,
+                            status,
+                            request_id.as_deref(),
+                            &text,
+                        ))
+                    })?;
 
                     // Only a request GitHub turned away as a whole is retried: one
                     // that came back with data is one it acted on, and asking
@@ -996,10 +1064,11 @@ impl GitHub {
         Ok(number)
     }
 
-    /// Open every one of `new`, in one request, answering with each one's
-    /// number or why it was not opened, in the order given.
+    /// Open every one of `new`, answering with each one's number or why it
+    /// was not opened, in the order given.
     ///
-    /// One GraphQL document with a `createPullRequest` per pull request. The
+    /// One GraphQL document per [`CREATES_PER_REQUEST`] pull requests, sent one
+    /// after another, with a `createPullRequest` per pull request. The
     /// fields of a mutation are executed one after another, in the order they
     /// are written, so the pull requests are numbered in the order given —
     /// bottom of a stack first — just as opening them one at a time did. A
@@ -1041,6 +1110,25 @@ impl GitHub {
             .ok_or_else(|| Error::new("failed to find repository"))?
             .id;
 
+        let mut answers = Vec::with_capacity(new.len());
+        for batch in new.chunks(CREATES_PER_REQUEST) {
+            // A batch GitHub failed as a whole may still have opened some of
+            // its pull requests; the caller finds out which by head branch.
+            match self.create_pull_requests_batch(&repository_id, batch).await {
+                Ok(batch_answers) => answers.extend(batch_answers),
+                Err(error) => answers.extend(batch.iter().map(|_| Err(error.clone()))),
+            }
+        }
+
+        Ok(answers)
+    }
+
+    /// One `CreatePullRequests` mutation for every one of `new`.
+    async fn create_pull_requests_batch(
+        &self,
+        repository_id: &str,
+        new: &[NewPullRequest<'_>],
+    ) -> Result<Vec<Result<u64>>> {
         #[derive(Deserialize)]
         #[serde(rename_all = "camelCase")]
         struct Created {
@@ -1119,6 +1207,70 @@ impl GitHub {
                 }
 
                 Err(error)
+            })
+            .collect())
+    }
+
+    /// The open pull request from each of `heads` that has one, in one
+    /// request, keyed by head branch.
+    pub async fn get_open_pull_requests_by_head(
+        &self,
+        heads: &[String],
+    ) -> Result<HashMap<String, u64>> {
+        if heads.is_empty() {
+            return Ok(HashMap::new());
+        }
+
+        #[derive(Deserialize)]
+        struct Data {
+            repository: Option<HashMap<String, Connection>>,
+        }
+        #[derive(Deserialize)]
+        struct Connection {
+            nodes: Vec<Option<Number>>,
+        }
+        #[derive(Deserialize)]
+        struct Number {
+            number: u64,
+        }
+
+        let mut variables = serde_json::Map::new();
+        variables.insert("owner".into(), self.config.owner.clone().into());
+        variables.insert("name".into(), self.config.repo.clone().into());
+        for (index, head) in heads.iter().enumerate() {
+            variables.insert(head_alias(index), head.clone().into());
+        }
+
+        let response: Response<Data> = self
+            .post_graphql(
+                &open_pull_requests_by_head_query_text(heads.len()),
+                "OpenPullRequestsByHead",
+                serde_json::Value::Object(variables),
+            )
+            .await?;
+        let mut found = response
+            .data
+            .and_then(|data| data.repository)
+            .ok_or_else(|| {
+                let mut error = Error::new("looking up pull requests by branch failed");
+                for error_message in response.errors.into_iter().flatten() {
+                    error.push(error_message.message);
+                }
+                error
+            })?;
+
+        Ok(heads
+            .iter()
+            .enumerate()
+            .filter_map(|(index, head)| {
+                let number = found
+                    .remove(&head_alias(index))?
+                    .nodes
+                    .into_iter()
+                    .flatten()
+                    .next()?
+                    .number;
+                Some((head.clone(), number))
             })
             .collect())
     }
@@ -1852,6 +2004,37 @@ mod tests {
     // wanted.
     #[allow(dead_code)]
     struct CreatePullRequests;
+
+    /// See [`CreatePullRequests`].
+    #[derive(GraphQLQuery)]
+    #[graphql(
+        schema_path = "src/gql/schema.docs.graphql",
+        query_path = "src/gql/open_pull_requests_by_head.graphql",
+        response_derives = "Debug"
+    )]
+    #[allow(dead_code)]
+    struct OpenPullRequestsByHead;
+
+    #[test]
+    fn the_query_finding_pull_requests_by_branch_is_the_one_checked_against_the_schema() {
+        assert_eq!(
+            open_pull_requests_by_head_query_text(2),
+            open_pull_requests_by_head::QUERY
+        );
+    }
+
+    #[test]
+    fn an_answer_that_is_not_json_names_the_request_and_shows_the_start_of_the_body() {
+        let body = format!("<html>\n  <body>{}</body></html>", "x".repeat(1000));
+        let error = unreadable_answer("CreatePullRequests", 502, Some("ABCD:1234"), &body);
+
+        assert!(error.starts_with(
+            "GitHub answered CreatePullRequests with HTTP 502, request id ABCD:1234 \
+             and a body that is not JSON: <html> <body>xxx"
+        ));
+        assert!(error.ends_with('…') && error.len() < 500, "{error}");
+        assert!(!unreadable_answer("Q", 200, None, "").contains("request id"));
+    }
 
     #[test]
     fn the_mutation_opening_pull_requests_is_the_one_checked_against_the_schema() {

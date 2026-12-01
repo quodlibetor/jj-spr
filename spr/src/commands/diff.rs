@@ -880,18 +880,85 @@ async fn apply(
         }
     }
 
-    let mut reviewers_to_request = Vec::new();
-    let created = add_error(&mut result, created);
-    if created.is_none() {
-        for (position, ..) in &creates {
-            plans[*position].row.outcome = Outcome::Failed;
+    let head_of = |create: &Work| match create {
+        Work::Create { head, .. } => Some(head.clone()),
+        _ => None,
+    };
+
+    // `None` for a create that failed with the request as a whole, whose error
+    // is `failed_whole`.
+    let mut failed_whole = None;
+    let mut created: Vec<std::result::Result<u64, Option<Error>>> = match created {
+        Ok(created) => created.into_iter().map(|c| c.map_err(Some)).collect(),
+        Err(error) => {
+            failed_whole = Some(error);
+            creates.iter().map(|_| Err(None)).collect()
+        }
+    };
+
+    // A request GitHub failed is no proof that it opened nothing: a mutation
+    // that runs past GitHub's timeout keeps the pull requests it had opened
+    // and answers with an error all the same. Each branch here was claimed by
+    // this run, so an open pull request from it is the one this run asked for,
+    // and recording it is what keeps the next run from opening it again.
+    let unanswered: Vec<String> = creates
+        .iter()
+        .zip(&created)
+        .filter(|(_, created)| created.is_err())
+        .filter_map(|((_, create), _)| head_of(create))
+        .collect();
+    if !unanswered.is_empty() {
+        match gh.get_open_pull_requests_by_head(&unanswered).await {
+            Ok(found) => {
+                for ((_, create), created) in creates.iter().zip(created.iter_mut()) {
+                    if created.is_ok() {
+                        continue;
+                    }
+                    if let Some(&number) = head_of(create).and_then(|head| found.get(&head)) {
+                        report.note(
+                            "⚠️",
+                            format!(
+                                "#{number} is open although GitHub answered the request opening it with an error"
+                            ),
+                        );
+                        *created = Ok(number);
+                    }
+                }
+            }
+            Err(error) => report.note(
+                "⚠️",
+                format!(
+                    "Could not check whether GitHub opened the pull requests it reported failing, \
+                     so a pull request may be open that no change records: {}",
+                    error.messages().join("; ")
+                ),
+            ),
         }
     }
-    if let Some(created) = created {
+
+    if let Some(error) = failed_whole
+        && created.iter().any(|created| created.is_err())
+    {
+        add_error(&mut result, Err::<(), _>(error));
+    }
+
+    let mut reviewers_to_request = Vec::new();
+    {
+        // A batch of creates that failed together answers each with the same
+        // error, which is worth saying once.
+        let mut said = HashSet::new();
         for ((position, create), created) in creates.into_iter().zip(created) {
-            let Some(number) = add_error(&mut result, created) else {
-                plans[position].row.outcome = Outcome::Failed;
-                continue;
+            let number = match created {
+                Ok(number) => number,
+                Err(error) => {
+                    if let Some(error) = error
+                        && said.insert(error.messages().clone())
+                    {
+                        add_error(&mut result, Err::<(), _>(error));
+                    }
+                    plans[position].row.outcome = Outcome::Failed;
+                    continue;
+                }
             };
             let pull_request_url = config.pull_request_url(number);
 
