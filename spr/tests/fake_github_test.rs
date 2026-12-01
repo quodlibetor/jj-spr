@@ -2076,6 +2076,11 @@ async fn reading_the_pull_requests_takes_the_same_requests_however_tall_the_stac
 ///
 /// The branches are pushed for real, in one push, and a push takes no time on
 /// this clock — so this pins what is asked of GitHub, not of git.
+///
+/// It pins what `diff` asks for together, not how fast the real client sends
+/// it: that client lets a few requests out at a time and goes one at a time
+/// once GitHub rate-limits it (see `jj_spr::github::pacing`), so past that cap a
+/// round costs more than one round trip. The fake sends whatever it is given.
 #[tokio::test(start_paused = true)]
 async fn a_run_waits_on_github_as_long_however_tall_the_stack() {
     const LATENCY: std::time::Duration = std::time::Duration::from_millis(100);

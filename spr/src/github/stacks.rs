@@ -9,7 +9,7 @@
 //! answers with, the failures it answers with, and the [`GitHub`] methods that
 //! call it.
 
-use super::GitHub;
+use super::{GitHub, pacing::Kind};
 
 /// A stack of pull requests, as returned by GitHub's Stacked Pull Requests
 /// REST API.
@@ -595,10 +595,14 @@ impl GitHub {
         let mut query = filter.to_vec();
         query.push(("per_page", "100".to_string()));
 
-        let first_page = octocrab
-            .get::<octocrab::Page<Stack>, _, _>(stacks_route(&self.config), Some(&query))
-            .await
-            .on_stack_scope(scope)?;
+        let (route, query) = (&stacks_route(&self.config), &query);
+        let first_page = super::rest(Kind::Read, || async move {
+            octocrab::instance()
+                .get::<octocrab::Page<Stack>, _, _>(route, Some(query))
+                .await
+        })
+        .await
+        .on_stack_scope(scope)?;
 
         octocrab.all_pages(first_page).await.on_stack_scope(scope)
     }
@@ -656,13 +660,14 @@ impl GitHub {
         route_path: String,
         pull_requests: &[u64],
     ) -> StackResult<Stack> {
-        octocrab::instance()
-            .post::<StackPullRequestNumbers, Stack>(
-                route_path,
-                Some(&StackPullRequestNumbers { pull_requests }),
-            )
-            .await
-            .on_stack_scope(scope)
+        let (route, body) = (&route_path, &StackPullRequestNumbers { pull_requests });
+        super::rest(Kind::Write, || async move {
+            octocrab::instance()
+                .post::<StackPullRequestNumbers, Stack>(route, Some(body))
+                .await
+        })
+        .await
+        .on_stack_scope(scope)
     }
 
     /// Take every pull request out of stack `stack_number`, releasing the lock
@@ -674,21 +679,19 @@ impl GitHub {
     /// can land. It leaves every base ref exactly as it found it, so a caller
     /// that wants the pull requests retargeted has to do that itself afterwards.
     pub async fn unstack(&self, stack_number: u64) -> StackResult<UnstackOutcome> {
-        let octocrab = octocrab::instance();
         let scope = StackScope::Stack { stack_number };
 
         // Not `Octocrab::post`, which always deserializes a response body:
         // GitHub answers 204 with no body when the stack is gone.
-        let response = octocrab
-            ._post(
-                stack_route(&self.config, stack_number, Some("unstack")),
-                None::<&()>,
-            )
-            .await
-            .on_stack_scope(scope)?;
-        let response = octocrab::map_github_error(response)
-            .await
-            .on_stack_scope(scope)?;
+        let route = &stack_route(&self.config, stack_number, Some("unstack"));
+        let response = super::rest(Kind::Write, || async move {
+            let octocrab = octocrab::instance();
+            let response = octocrab._post(route.as_str(), None::<&()>).await?;
+
+            octocrab::map_github_error(response).await
+        })
+        .await
+        .on_stack_scope(scope)?;
 
         if response.status().as_u16() == 204 {
             return Ok(UnstackOutcome::Dissolved);

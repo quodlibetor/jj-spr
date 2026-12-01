@@ -10,6 +10,7 @@ use serde::Deserialize;
 
 use crate::{
     error::{Error, Result, ResultExt},
+    github::pacing::Kind,
     message::{MessageSection, MessageSectionsMap, build_github_body, parse_message},
 };
 use std::{
@@ -18,6 +19,7 @@ use std::{
 };
 
 mod api;
+pub mod pacing;
 mod stacks;
 
 pub use api::{GitHubApi, GitHubRule};
@@ -346,6 +348,17 @@ pub struct QueuedPullRequest {
 )]
 pub struct PullRequestQuery;
 
+/// Make the REST request `attempt` makes through [`pacing::GITHUB`], retrying it
+/// while GitHub rate-limits it.
+async fn rest<T, Fut>(kind: Kind, attempt: impl Fn() -> Fut) -> octocrab::Result<T>
+where
+    Fut: std::future::Future<Output = octocrab::Result<T>>,
+{
+    pacing::GITHUB
+        .send(kind, attempt, pacing::octocrab_backoff)
+        .await
+}
+
 /// The alias the `index`th pull request is asked for under in
 /// [`pull_requests_query_text`].
 fn pull_request_alias(index: usize) -> String {
@@ -534,21 +547,28 @@ impl GitHub {
     }
 
     pub async fn get_github_user(login: String) -> Result<UserWithName> {
-        octocrab::instance()
-            .get::<UserWithName, _, _>(format!("/users/{}", login), None::<&()>)
-            .await
-            .map_err(Error::from)
+        let route = format!("/users/{login}");
+
+        let route = &route;
+        rest(Kind::Read, || async move {
+            octocrab::instance()
+                .get::<UserWithName, _, _>(route, None::<&()>)
+                .await
+        })
+        .await
+        .map_err(Error::from)
     }
 
     pub async fn get_github_team(
         owner: String,
         team: String,
     ) -> Result<octocrab::models::teams::Team> {
-        octocrab::instance()
-            .teams(owner)
-            .get(team)
-            .await
-            .map_err(Error::from)
+        let (owner, team) = (&owner, &team);
+        rest(Kind::Read, || async move {
+            octocrab::instance().teams(owner).get(team).await
+        })
+        .await
+        .map_err(Error::from)
     }
 
     pub async fn get_pull_request(self, number: u64) -> Result<PullRequest> {
@@ -670,18 +690,102 @@ impl GitHub {
         operation_name: &str,
         variables: serde_json::Value,
     ) -> Result<Response<Data>> {
-        Ok(self
-            .graphql_client
-            .post("https://api.github.com/graphql")
-            .json(&serde_json::json!({
-                "query": query,
-                "operationName": operation_name,
-                "variables": variables,
-            }))
-            .send()
-            .await?
-            .json()
-            .await?)
+        /// A request that failed, and whether that was GitHub rate-limiting it.
+        struct Failed {
+            error: Error,
+            backoff: Option<pacing::Backoff>,
+        }
+
+        impl<E: Into<Error>> From<E> for Failed {
+            fn from(error: E) -> Self {
+                Failed {
+                    error: error.into(),
+                    backoff: None,
+                }
+            }
+        }
+
+        let body = serde_json::json!({
+            "query": query,
+            "operationName": operation_name,
+            "variables": variables,
+        });
+        let kind = if query.trim_start().starts_with("mutation") {
+            Kind::Write
+        } else {
+            Kind::Read
+        };
+        let (body, client) = (&body, &self.graphql_client);
+
+        pacing::GITHUB
+            .send(
+                kind,
+                || async move {
+                    let response = client
+                        .post("https://api.github.com/graphql")
+                        .json(body)
+                        .send()
+                        .await?;
+
+                    let header = |name: &str| {
+                        response
+                            .headers()
+                            .get(name)
+                            .and_then(|value| value.to_str().ok())
+                            .map(str::to_string)
+                    };
+                    let status = response.status().as_u16();
+                    let retry_after = header("retry-after");
+                    let remaining = header("x-ratelimit-remaining");
+                    let reset_in = header("x-ratelimit-reset")
+                        .and_then(|reset| reset.parse::<u64>().ok())
+                        .map(|reset| {
+                            let now = std::time::SystemTime::now()
+                                .duration_since(std::time::UNIX_EPOCH)
+                                .unwrap_or_default()
+                                .as_secs();
+                            std::time::Duration::from_secs(reset.saturating_sub(now))
+                        });
+
+                    let value: serde_json::Value = response.json().await?;
+
+                    // Only a request GitHub turned away as a whole is retried: one
+                    // that came back with data is one it acted on, and asking
+                    // again could do the same thing twice.
+                    if value.get("data").is_none_or(serde_json::Value::is_null) {
+                        let messages: Vec<String> = value
+                            .get("errors")
+                            .and_then(serde_json::Value::as_array)
+                            .into_iter()
+                            .flatten()
+                            .chain(value.get("message").into_iter().map(|_| &value))
+                            .filter_map(|error| error.get("message")?.as_str())
+                            .map(str::to_string)
+                            .collect();
+
+                        if let Some(backoff) = pacing::graphql_backoff(
+                            status,
+                            retry_after.as_deref(),
+                            remaining.as_deref(),
+                            reset_in,
+                            &messages,
+                        ) {
+                            return Err(Failed {
+                                error: Error::new(format!(
+                                    "GitHub rate-limited the request: {}",
+                                    messages.join("; ")
+                                )),
+                                backoff: Some(backoff),
+                            });
+                        }
+                    }
+
+                    Ok(serde_json::from_value(value)?)
+                },
+                |failed: &Failed| failed.backoff,
+            )
+            .await
+            .map_err(|failed| failed.error)
     }
 
     /// Bring the local copies of `branches` up to date with the remote, each
@@ -1020,15 +1124,18 @@ impl GitHub {
     }
 
     pub async fn update_pull_request(&self, number: u64, updates: PullRequestUpdate) -> Result<()> {
-        octocrab::instance()
-            .patch::<octocrab::models::pulls::PullRequest, _, _>(
-                format!(
-                    "/repos/{}/{}/pulls/{}",
-                    self.config.owner, self.config.repo, number
-                ),
-                Some(&updates),
-            )
-            .await?;
+        let route = format!(
+            "/repos/{}/{}/pulls/{}",
+            self.config.owner, self.config.repo, number
+        );
+
+        let (route, updates) = (&route, &updates);
+        rest(Kind::Write, || async move {
+            octocrab::instance()
+                .patch::<octocrab::models::pulls::PullRequest, _, _>(route, Some(updates))
+                .await
+        })
+        .await?;
 
         Ok(())
     }
@@ -1043,18 +1150,21 @@ impl GitHub {
         number: u64,
         base_branch: &GitHubBranch,
     ) -> Result<GitHubBranch> {
-        let updated = octocrab::instance()
-            .patch::<octocrab::models::pulls::PullRequest, _, _>(
-                format!(
-                    "/repos/{}/{}/pulls/{}",
-                    self.config.owner, self.config.repo, number
-                ),
-                Some(&PullRequestUpdate {
-                    base: Some(base_branch.branch_name().to_string()),
-                    ..Default::default()
-                }),
-            )
-            .await?;
+        let route = format!(
+            "/repos/{}/{}/pulls/{}",
+            self.config.owner, self.config.repo, number
+        );
+        let update = PullRequestUpdate {
+            base: Some(base_branch.branch_name().to_string()),
+            ..Default::default()
+        };
+        let (route, update) = (&route, &update);
+        let updated = rest(Kind::Write, || async move {
+            octocrab::instance()
+                .patch::<octocrab::models::pulls::PullRequest, _, _>(route, Some(update))
+                .await
+        })
+        .await?;
 
         self.config
             .new_github_branch_from_ref(&updated.base.ref_field)
@@ -1256,15 +1366,15 @@ impl GitHub {
     ) -> Result<()> {
         #[derive(Deserialize)]
         struct Ignore {}
-        let _: Ignore = octocrab::instance()
-            .post(
-                format!(
-                    "/repos/{}/{}/pulls/{}/requested_reviewers",
-                    self.config.owner, self.config.repo, number
-                ),
-                Some(&reviewers),
-            )
-            .await?;
+        let route = format!(
+            "/repos/{}/{}/pulls/{}/requested_reviewers",
+            self.config.owner, self.config.repo, number
+        );
+        let (route, reviewers) = (&route, &reviewers);
+        let _: Ignore = rest(Kind::Write, || async move {
+            octocrab::instance().post(route, Some(reviewers)).await
+        })
+        .await?;
 
         Ok(())
     }
