@@ -42,9 +42,9 @@
 use std::future::Future;
 
 use super::{
-    AsyncMerge, GitHub, MergeQueue, MergeQueueEntry, PullRequest, PullRequestMergeability,
-    PullRequestRequestReviewers, PullRequestUpdate, QueuedPullRequest, Stack, StackResult,
-    StackedPullRequest, UnstackOutcome,
+    AsyncMerge, GitHub, MergeQueue, MergeQueueEntry, NewPullRequest, PullRequest,
+    PullRequestMergeability, PullRequestRequestReviewers, PullRequestUpdate, QueuedPullRequest,
+    Stack, StackResult, StackedPullRequest, UnstackOutcome,
 };
 use crate::{error::Result, github::GitHubBranch, message::MessageSectionsMap};
 
@@ -181,6 +181,12 @@ pub trait GitHubApi {
         draft: bool,
     ) -> impl Future<Output = Result<u64>>;
 
+    /// See [`GitHub::create_pull_requests`].
+    fn create_pull_requests(
+        &self,
+        new: &[NewPullRequest<'_>],
+    ) -> impl Future<Output = Result<Vec<Result<u64>>>>;
+
     /// See [`GitHub::update_pull_request`].
     fn update_pull_request(
         &self,
@@ -315,6 +321,10 @@ impl GitHubApi for GitHub {
         draft: bool,
     ) -> Result<u64> {
         GitHub::create_pull_request(self, message, base_ref_name, head_ref_name, draft).await
+    }
+
+    async fn create_pull_requests(&self, new: &[NewPullRequest<'_>]) -> Result<Vec<Result<u64>>> {
+        GitHub::create_pull_requests(self, new).await
     }
 
     async fn update_pull_request(&self, number: u64, updates: PullRequestUpdate) -> Result<()> {

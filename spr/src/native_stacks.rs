@@ -658,6 +658,15 @@ impl StackSession {
             .flat_map(|chain| chain.retargeted.iter().copied())
             .collect();
 
+        // Every member of every chain is asked about below, and the pull requests
+        // this run has just opened were not among those asked about when it
+        // started; asking about them all now costs one round trip, not one each.
+        let members: Vec<u64> = chains
+            .iter()
+            .flat_map(|chain| chain.pull_requests.iter().copied())
+            .collect();
+        self.look_up(gh, &members).await?;
+
         let mut outcomes = Vec::with_capacity(chains.len());
         for chain in &chains {
             let outcome = self.register_chain(gh, chain, &retargeted, apply).await?;
@@ -772,8 +781,8 @@ impl StackSession {
         // set rather than this chain's: the pull request that dooms a stack may
         // have ended up in a different chain from the other members of it.
         //
-        // On a real run these stacks are already gone — the loop dissolved them
-        // as it retargeted — so this finds nothing and only a dry run reaches
+        // On a real run these stacks are already gone — the run dissolved them
+        // before it retargeted — so this finds nothing and only a dry run reaches
         // it. That is the point: without it a dry run would report the stack it
         // can still see instead of what the run would do to it.
         let (doomed, surviving): (Vec<Stack>, Vec<Stack>) = holders

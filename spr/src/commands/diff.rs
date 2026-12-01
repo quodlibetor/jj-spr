@@ -5,15 +5,15 @@
  * LICENSE file in the root directory of this source tree.
  */
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::iter::zip;
 
 use crate::{
     config::BaseStrategy,
     error::{Error, Result, ResultExt, add_error},
     github::{
-        GitHub, GitHubBranch, PullRequest, PullRequestRequestReviewers, PullRequestState,
-        PullRequestUpdate,
+        GitHub, GitHubBranch, NewPullRequest, PullRequest, PullRequestRequestReviewers,
+        PullRequestState, PullRequestUpdate,
     },
     jj::{DryRunAction, PreparedCommit, StackChange},
     message::{MessageSection, build_stack_section, validate_commit_message},
@@ -317,9 +317,11 @@ pub async fn diff(
 
     let mut message_on_prompt = "".to_string();
 
-    // The changes are walked bottom-up, so the change below the one being
-    // pushed has already been pushed and can be offered to it as a base. See
-    // [`linear_base`] for when that offer is taken up.
+    // The changes are planned bottom-up, so the change below the one being
+    // planned has already been planned and can be offered to it as a base. See
+    // [`linear_base`] for when that offer is taken up. Nothing is pushed until
+    // every change is planned: the commits each would push are built locally,
+    // and the change above builds on those.
     //
     // The run starts holding the change under its own bottom, where there is one
     // with a pull request whose branch still carries it: that change is below
@@ -327,12 +329,13 @@ pub async fn diff(
     // is not the thing that pushed it.
     let mut change_below: Option<PushedChange> = below;
 
-    // The ordered pull requests of the run, which the registration needs and
-    // which no revset can answer: whether one change's pull request is chained
-    // to the one below is decided inside the loop, from trees and from what
-    // GitHub already has. Accumulated bottom-up, as the loop walks, on top of
-    // the chain the run already sits on.
-    let mut links: Vec<ChainLink> = below_links;
+    // The names of the branches this run is about to create. Pushing one used
+    // to put it among the local refs before the next change chose a name, and
+    // with the push deferred to the end of the run that has to be remembered
+    // here, or two changes with one title would choose the same branch.
+    let mut claimed_branches: HashSet<String> = HashSet::new();
+
+    let mut plans: Vec<Planned> = Vec::with_capacity(prepared_commits.len());
 
     for (prepared_commit, pull_request) in zip(prepared_commits.iter_mut(), pull_requests) {
         if result.is_err() {
@@ -343,11 +346,11 @@ pub async fn diff(
             write_commit_title(prepared_commit)?;
         }
 
-        // The further implementation of the diff command is in a separate function.
-        // This makes it easier to run the code to update the local commit message
-        // with all the changes that the implementation makes at the end, even if
-        // the implementation encounters an error or exits early.
-        let pushed = diff_impl(
+        // Planning is in a separate function. This makes it easier to run the
+        // code to update the local commit message with all the changes that
+        // planning makes at the end, even if it encounters an error or exits
+        // early.
+        let planned = plan_change(
             &opts,
             &mut message_on_prompt,
             jj,
@@ -357,20 +360,47 @@ pub async fn diff(
             master_base_oid,
             pull_request,
             change_below.as_ref(),
-            stacks.as_mut(),
             &stack_changes,
             &known_reviewers,
+            &mut claimed_branches,
         )
         .await;
 
-        match pushed {
-            Ok(pushed) => {
-                links.push(pushed.link());
-                change_below = Some(pushed);
+        match planned {
+            Ok(planned) => {
+                change_below = Some(planned.pushed.clone());
+                plans.push(planned);
             }
             Err(error) => result = Err(error),
         }
     }
+
+    // A run that could not plan every change pushes nothing, so that a failure
+    // part-way up a stack leaves GitHub as it found it.
+    if result.is_ok() && !opts.dry_run {
+        add_error(
+            &mut result,
+            apply(
+                jj,
+                gh,
+                config,
+                prepared_commits.as_mut_slice(),
+                &mut plans,
+                stacks.as_mut(),
+                opts.draft,
+            )
+            .await,
+        );
+    }
+
+    // The ordered pull requests of the run, which the registration needs and
+    // which no revset can answer: whether one change's pull request is chained
+    // to the one below is decided while planning, from trees and from what
+    // GitHub already has, and the numbers of the pull requests this run opened
+    // are only known once [`apply`] has opened them. Bottom-up, on top of the
+    // chain the run already sits on.
+    let mut links: Vec<ChainLink> = below_links;
+    links.extend(plans.iter().map(|plan| plan.pushed.link()));
 
     // This updates the commit message in the local Jujutsu repository (if it was
     // changed by the implementation)
@@ -422,8 +452,8 @@ pub async fn diff(
 
     // Now that every commit this run touched has a PR, the stack's shape is
     // known and each PR can be told about it. This has to be a second pass:
-    // during the loop above, the PRs for commits further up the stack may not
-    // exist yet.
+    // until the run has opened them, the PRs for commits further up the stack
+    // may not exist yet.
     //
     // Under `--cherry-pick` a PR keeps an existing base branch but is otherwise
     // based straight on master, so the run's PRs may or may not be stacked on
@@ -554,6 +584,23 @@ pub async fn diff(
     result
 }
 
+/// A new branch, named by `name` from the refs that exist and the branches this
+/// run has already claimed, and claimed in turn.
+fn claim_branch(
+    jj: &crate::jj::Jujutsu,
+    config: &crate::config::Config,
+    claimed: &mut HashSet<String>,
+    name: impl FnOnce(&HashSet<String>) -> String,
+) -> Result<GitHubBranch> {
+    let mut taken = jj.get_all_ref_names()?;
+    taken.extend(claimed.iter().cloned());
+
+    let branch = config.new_github_branch(&name(&taken));
+    claimed.insert(branch.local().to_string());
+
+    Ok(branch)
+}
+
 /// A name in a change's Reviewers section that GitHub knows.
 #[derive(Debug, Clone)]
 enum KnownReviewer {
@@ -601,7 +648,7 @@ async fn look_up_reviewers(
 /// A change this run has already dealt with, offered to the change stacked on
 /// top of it as the base its pull request could have.
 ///
-/// Only [`diff_impl`] makes one, and only for a change that has a pull request
+/// Only [`plan_change`] makes one, and only for a change that has a pull request
 /// or is about to get one, so "the change below has no pull request" — one of
 /// the conditions that sends a change back to a base branch of its own — needs
 /// no field: it is the absence of a `PushedChange`.
@@ -635,6 +682,10 @@ struct PushedChange {
     /// The pull request this change's own is based on, where the base ref of
     /// this one is the head ref of that one. See [`chain_link`].
     based_on: Option<u64>,
+    /// Whether this change's pull request is based on the head branch of the
+    /// change below, which is `based_on` before the change below has a number.
+    /// See [`is_chained`].
+    chained: bool,
     /// Whether the run moves this change's pull request onto a different base
     /// branch, which no stack holding it can survive.
     retargeted: bool,
@@ -649,6 +700,347 @@ impl PushedChange {
             retargeted: self.retargeted,
         }
     }
+}
+
+/// What planning one change leaves for [`apply`] to do.
+struct Planned {
+    /// What the change above is offered as a base, and what the stack
+    /// registration is told about this change.
+    pushed: PushedChange,
+    /// What this change adds to the run's one push.
+    push: Push,
+    /// What this change asks of GitHub once everything is pushed.
+    work: Work,
+}
+
+/// A change's share of the run's one `git push --atomic`.
+#[derive(Default)]
+struct Push {
+    /// `--force-with-lease` arguments, one for each branch the change rewrites.
+    leases: Vec<String>,
+    refspecs: Vec<String>,
+}
+
+/// What a change asks of GitHub once the run's push has gone through.
+enum Work {
+    Nothing,
+    /// A pull request with nothing to push whose title and body are rewritten,
+    /// as `--update-message` asks.
+    UpdateMessage {
+        number: u64,
+        updates: PullRequestUpdate,
+    },
+    /// A pull request whose branch the push moved.
+    Update(Box<Update>),
+    /// A pull request to open, on the branch the push created.
+    Create {
+        base: String,
+        head: String,
+        requested_reviewers: PullRequestRequestReviewers,
+    },
+}
+
+/// What has to happen to an existing pull request after its branch is pushed.
+struct Update {
+    pull_request: PullRequest,
+    /// Whether its base moves, which no stack holding it survives.
+    retargeted: bool,
+    /// The base it ends the run with; `None` is the master branch.
+    base_branch: Option<GitHubBranch>,
+    /// The base it is moving off, where it had one of its own.
+    old_base: Option<GitHubBranch>,
+    updates: PullRequestUpdate,
+    /// The branch a repair put back so the pull request could be reopened.
+    scaffold: Option<crate::reopen::Scaffold>,
+}
+
+/// Carry out what planning the run's changes left to do, in a fixed number of
+/// rounds however many changes there are: one push for every branch, then the
+/// dissolving of any GitHub stack in the way of a base that moves, then every
+/// pull request's update and every new pull request at once, then the
+/// reviewers of the new ones.
+///
+/// The push is atomic, so a run that fails there leaves every branch where it
+/// was. Past the push, a failure on one pull request does not stop the others;
+/// every failure is reported.
+///
+/// The order is GitHub's to set, not jj-spr's. A pull request's head branch,
+/// and any base branch built for it, have to be on the remote in the state its
+/// base assumes before GitHub is asked to diff it against that base — so the
+/// push comes first. A stack refuses any base change while it holds the pull
+/// request (`GitHubRule::StackLocksBaseRefs`), so the dissolving comes before
+/// the retargeting; and it comes after the push, so that a push that fails
+/// leaves the stack standing.
+async fn apply(
+    jj: &crate::jj::Jujutsu,
+    gh: &impl crate::github::GitHubApi,
+    config: &crate::config::Config,
+    prepared_commits: &mut [PreparedCommit],
+    plans: &mut [Planned],
+    mut stacks: Option<&mut StackSession>,
+    draft: bool,
+) -> Result<()> {
+    let leases: Vec<&String> = plans.iter().flat_map(|plan| &plan.push.leases).collect();
+    let refspecs: Vec<&String> = plans.iter().flat_map(|plan| &plan.push.refspecs).collect();
+
+    if !refspecs.is_empty() {
+        let mut cmd = jj.git_command();
+        cmd.arg("push")
+            .arg("--atomic")
+            .arg("--no-verify")
+            .args(leases)
+            .arg("--")
+            .arg(&config.remote_name)
+            .args(refspecs);
+
+        run_command(&mut cmd)
+            .await
+            .reword("git push failed".to_string())?;
+    }
+
+    let mut updates: Vec<Update> = Vec::new();
+    let mut message_updates: Vec<(u64, PullRequestUpdate)> = Vec::new();
+    // By position in the run, bottom first, which is the order they are opened
+    // in and so the order they are numbered in.
+    let mut creates: Vec<(usize, String, String, PullRequestRequestReviewers)> = Vec::new();
+    for (position, plan) in plans.iter_mut().enumerate() {
+        match std::mem::replace(&mut plan.work, Work::Nothing) {
+            Work::Nothing => (),
+            Work::UpdateMessage { number, updates } => message_updates.push((number, updates)),
+            Work::Update(update) => updates.push(*update),
+            Work::Create {
+                base,
+                head,
+                requested_reviewers,
+            } => creates.push((position, base, head, requested_reviewers)),
+        }
+    }
+
+    // GitHub refuses to change the base of a pull request that is in a stack,
+    // so any stack holding one this run retargets has to go first. Every path
+    // in [`apply_update`] that sends a base does so only when `retargeted`, so
+    // asking here rather than at each of them is what stops the condition
+    // drifting from the calls it has to precede.
+    for update in updates.iter().filter(|update| update.retargeted) {
+        dissolve_any_stack_holding(
+            stacks.as_deref_mut(),
+            gh,
+            update.pull_request.number,
+            DissolveReason::ToMoveABase,
+        )
+        .await?;
+    }
+
+    let mut result = Ok(());
+
+    let updated = futures::future::join_all(
+        updates
+            .into_iter()
+            .map(|update| futures::future::Either::Left(apply_update(gh, config, update)))
+            .chain(message_updates.into_iter().map(|(number, updates)| {
+                futures::future::Either::Right(async move {
+                    gh.update_pull_request(number, updates).await?;
+                    output("✍", &format!("Updated #{number}'s message on GitHub"))
+                })
+            })),
+    );
+
+    let new: Vec<NewPullRequest> = creates
+        .iter()
+        .map(|(position, base, head, _)| NewPullRequest {
+            message: &prepared_commits[*position].message,
+            base_ref_name: base.clone(),
+            head_ref_name: head.clone(),
+            draft,
+        })
+        .collect();
+
+    let (updated, created) = futures::join!(updated, gh.create_pull_requests(&new));
+    drop(new);
+
+    for outcome in updated {
+        add_error(&mut result, outcome);
+    }
+
+    let mut reviewers_to_request = Vec::new();
+    if let Some(created) = add_error(&mut result, created) {
+        for ((position, _, _, requested_reviewers), created) in creates.into_iter().zip(created) {
+            let Some(number) = add_error(&mut result, created) else {
+                continue;
+            };
+            let pull_request_url = config.pull_request_url(number);
+
+            output(
+                "✨",
+                &format!("Created new Pull Request #{number}: {pull_request_url}"),
+            )?;
+
+            let commit = &mut prepared_commits[position];
+            commit
+                .message
+                .insert(MessageSection::PullRequest, pull_request_url);
+            commit.message_changed = true;
+            plans[position].pushed.pull_request_number = Some(number);
+
+            // Nothing to ask for is no reason for a request.
+            if !requested_reviewers.reviewers.is_empty()
+                || !requested_reviewers.team_reviewers.is_empty()
+            {
+                reviewers_to_request.push((number, requested_reviewers));
+            }
+        }
+    }
+
+    // A change whose pull request is based on one this run has just opened is
+    // chained to it, which could not be said until it had a number.
+    for position in 1..plans.len() {
+        if plans[position].pushed.chained && plans[position].pushed.based_on.is_none() {
+            plans[position].pushed.based_on = plans[position - 1].pushed.pull_request_number;
+        }
+    }
+
+    let requested = futures::future::join_all(
+        reviewers_to_request
+            .into_iter()
+            .map(|(number, reviewers)| async move {
+                (number, gh.request_reviewers(number, reviewers).await)
+            }),
+    )
+    .await;
+    for (number, outcome) in requested {
+        if let Err(error) = outcome {
+            output("⚠️", &format!("Requesting reviewers for #{number} failed"))?;
+            for message in error.messages() {
+                output("  ", message)?;
+            }
+        }
+    }
+
+    result
+}
+
+/// Bring one existing pull request into line with its pushed branch: move its
+/// base where that changed, taking away a base branch of ours it moves off, and
+/// send whatever else changed.
+async fn apply_update(
+    gh: &impl crate::github::GitHubApi,
+    config: &crate::config::Config,
+    update: Update,
+) -> Result<()> {
+    let Update {
+        pull_request,
+        retargeted: _,
+        base_branch,
+        old_base,
+        updates: mut pull_request_updates,
+        scaffold,
+    } = update;
+
+    // The branch the pull request ends this run based on, named before
+    // the branches below take `base_branch` apart, because what becomes
+    // of a repair's scaffold is settled after them and by this.
+    let final_base = base_branch
+        .as_ref()
+        .unwrap_or(&config.master_ref)
+        .branch_name()
+        .to_string();
+
+    if let Some(base_branch) = base_branch {
+        // We are using a base branch.
+
+        // A base branch of ours that the Pull Request is moving off —
+        // which is what a stack migrating to `spr.baseStrategy =
+        // linear` does — is nobody's once it has moved, so it goes.
+        // Retargeting and deleting have to happen in that order and the
+        // retarget has to be confirmed first, which is why this does not
+        // go through `pull_request_updates` with everything else.
+        let obsolete_base = old_base.as_ref().filter(|old| {
+            old.branch_name() != base_branch.branch_name()
+                && config.is_synthetic_base_branch(old.branch_name())
+        });
+
+        if let Some(obsolete_base) = obsolete_base {
+            let deleted = gh
+                .retarget_pull_request(pull_request.number, &base_branch, obsolete_base)
+                .await?;
+
+            output(
+                "🎯",
+                &format!(
+                    "Retargeted Pull Request #{} to {}",
+                    pull_request.number,
+                    base_branch.branch_name()
+                ),
+            )?;
+
+            if deleted {
+                output("🗑️", &format!("Deleted {}", obsolete_base.branch_name()))?;
+            }
+        } else if pull_request.base.branch_name() != base_branch.branch_name() {
+            // If the Pull Request's base is not set to the base branch
+            // yet, change that now.
+            pull_request_updates.base = Some(base_branch.branch_name().to_string());
+        }
+    } else {
+        // The Pull Request is against the master branch (or we are
+        // retargeting it to master), so there was no base branch of
+        // ours in the run's push. There may still be one it is moving
+        // off: retarget it to master and, where that branch was ours,
+        // take it away — in that order, because a base branch deleted
+        // while the pull request still points at it closes the pull
+        // request.
+        if let Some(ref old_base) = old_base {
+            let deleted = gh
+                .retarget_to_master_branch(pull_request.number, old_base)
+                .await?;
+
+            output(
+                "🎯",
+                &format!(
+                    "Retargeted Pull Request #{} to {}",
+                    pull_request.number,
+                    config.master_ref.branch_name()
+                ),
+            )?;
+
+            if deleted {
+                output("🗑️", &format!("Deleted {}", old_base.branch_name()))?;
+            }
+        }
+    }
+
+    if !pull_request_updates.is_empty() {
+        gh.update_pull_request(pull_request.number, pull_request_updates)
+            .await?;
+    }
+
+    // The branch a repair put back is the repair's to take away, and now
+    // is when it may go: the retargeting above is done and GitHub has
+    // confirmed it, so nothing points at the branch any more and taking
+    // it away closes nothing. A branch this run went on to make the
+    // pull request's real base is not a scaffold any more and stays.
+    //
+    // A run that fails between the repair and here leaves the branch
+    // behind, and deliberately so — it is the base of an open pull
+    // request by then, and taking it away would close the pull request
+    // this run has just put back. It is left for the next run to
+    // retarget off and delete, or for `jj spr cleanup` to sweep once
+    // nothing is based on it.
+    if let Some(scaffold) = scaffold {
+        if scaffold.branch().branch_name() == final_base {
+            // Kept, and deliberately not reported: the branch is where
+            // the pull request lives now, so there is nothing left of
+            // the repair to say.
+        } else {
+            let name = scaffold.branch().branch_name().to_string();
+
+            if scaffold.take_away(gh).await? {
+                output("🗑️", &format!("Deleted {name}"))?;
+            }
+        }
+    }
+
+    Ok(())
 }
 
 /// Say what became of the run's stack registration.
@@ -801,6 +1193,7 @@ fn below_the_run(
         behind,
         pull_request_number: Some(parent_pull_request.number),
         based_on: chain.len().checked_sub(2).map(|below| chain[below].number),
+        chained: chain.len() > 1,
         retargeted: false,
     };
 
@@ -823,13 +1216,20 @@ fn chain_link(
     linear_base: Option<&PushedChange>,
     base_branch: Option<&GitHubBranch>,
 ) -> Option<u64> {
-    let below = linear_base?;
-
-    if base_branch?.branch_name() != below.branch.branch_name() {
+    if !is_chained(linear_base, base_branch) {
         return None;
     }
 
-    below.pull_request_number
+    linear_base?.pull_request_number
+}
+
+/// Whether [`chain_link`] holds but for the number: this change's pull request
+/// is based on the head branch of the change below, whose pull request may be
+/// one this run has yet to open. The number is filled in once it is open.
+fn is_chained(linear_base: Option<&PushedChange>, base_branch: Option<&GitHubBranch>) -> bool {
+    linear_base
+        .zip(base_branch)
+        .is_some_and(|(below, base)| base.branch_name() == below.branch.branch_name())
 }
 
 /// The pull request branch that the change above `change_below` should be
@@ -965,16 +1365,19 @@ fn pr_head_parents(pr_head_oid: Oid, pr_base_parent: Option<Oid>) -> Vec<Oid> {
     parents
 }
 
-/// Push one change and create or update its pull request.
+/// Plan one change: build, locally, the commits its branches are to point at,
+/// and work out what its pull request needs from GitHub once they are pushed.
+/// Nothing is pushed here and, but for putting back a pull request GitHub
+/// closed, nothing is asked of GitHub — [`apply`] does that for the whole run.
 ///
-/// Returns what the change above it needs to know to be based on it: see
-/// [`PushedChange`].
-// Everything but `local_commit`, `pull_request` and `change_below` is the same
-// for every change in the run, and is only threaded through because there is
-// nothing yet to hold it. Those want bundling into a struct; until then the
+/// The plan carries what the change above it needs to know to be based on it:
+/// see [`PushedChange`].
+// Everything but `local_commit`, `pull_request`, `change_below` and
+// `claimed_branches` is the same for every change in the run, and is only
+// threaded through because there is nothing yet to hold it. Those want bundling into a struct; until then the
 // lint has nothing to tell us that the call site does not.
 #[allow(clippy::too_many_arguments)]
-async fn diff_impl(
+async fn plan_change(
     opts: &DiffOptions,
     message_on_prompt: &mut String,
     jj: &crate::jj::Jujutsu,
@@ -984,10 +1387,10 @@ async fn diff_impl(
     master_base_oid: Oid,
     mut pull_request: Option<PullRequest>,
     change_below: Option<&PushedChange>,
-    stacks: Option<&mut StackSession>,
     stack_changes: &HashMap<u64, StackChange>,
     known_reviewers: &HashMap<String, KnownReviewer>,
-) -> Result<PushedChange> {
+    claimed_branches: &mut HashSet<String>,
+) -> Result<Planned> {
     // Parsed commit message of the local commit
     let message = &mut local_commit.message;
 
@@ -1252,9 +1655,9 @@ async fn diff_impl(
 
     let pull_request_branch = match &pull_request {
         Some(pr) => pr.head.clone(),
-        None => {
-            config.new_github_branch(&config.get_new_branch_name(&jj.get_all_ref_names()?, title))
-        }
+        None => claim_branch(jj, config, claimed_branches, |taken| {
+            config.get_new_branch_name(taken, title)
+        })?,
     };
 
     // Get the tree ids of the current head of the Pull Request, as well as the
@@ -1351,6 +1754,8 @@ async fn diff_impl(
                 output("✅", "No update necessary")?;
             }
 
+            let mut work = Work::Nothing;
+
             if opts.update_message {
                 // However, the user requested to update the commit message on
                 // GitHub
@@ -1366,9 +1771,10 @@ async fn diff_impl(
                         )?;
                     } else {
                         // ...and there are actual changes to the message
-                        gh.update_pull_request(pull_request.number, pull_request_updates)
-                            .await?;
-                        output("✍", "Updated commit message on GitHub")?;
+                        work = Work::UpdateMessage {
+                            number: pull_request.number,
+                            updates: pull_request_updates,
+                        };
                     }
                 }
             }
@@ -1379,16 +1785,21 @@ async fn diff_impl(
             // in the middle that needs no push must not sever the chain — so it
             // reports its pull request and what that is based on, which is the
             // base it already has rather than one this run chose.
-            return Ok(PushedChange {
-                local_oid: local_commit.oid,
-                head_oid: pull_request.head_oid,
-                branch: pull_request.head.clone(),
-                pushed_as_cherry_pick,
-                behind,
-                pull_request_number: Some(pull_request.number),
-                based_on: chain_link(linear_base, Some(&pull_request.base)),
-                // Nothing was pushed, so nothing was retargeted either.
-                retargeted: false,
+            return Ok(Planned {
+                pushed: PushedChange {
+                    local_oid: local_commit.oid,
+                    head_oid: pull_request.head_oid,
+                    branch: pull_request.head.clone(),
+                    pushed_as_cherry_pick,
+                    behind,
+                    pull_request_number: Some(pull_request.number),
+                    based_on: chain_link(linear_base, Some(&pull_request.base)),
+                    chained: is_chained(linear_base, Some(&pull_request.base)),
+                    // Nothing was pushed, so nothing was retargeted either.
+                    retargeted: false,
+                },
+                push: Push::default(),
+                work,
             });
         }
     }
@@ -1416,7 +1827,7 @@ async fn diff_impl(
     //     off a base branch onto the branch below it has to gain that branch's
     //     tip as an ancestor in the same push, or GitHub would diff it against
     //     the wrong commit. `needs_merging_master` is not consulted: the change
-    //     below is this change's parent and was pushed in this run, so whatever
+    //     below is this change's parent and is pushed by this run, so whatever
     //     master it needed is already in its head commit, and merging that
     //     commit brings master in with it.
     // (1) the parent tree of this commit is unchanged and we do not need to
@@ -1539,8 +1950,9 @@ async fn diff_impl(
         // request is retargeted at whichever it turns out to be.
         let base_branch = match base_branch {
             Some(base_branch) if may_push_base_commit_to(config, &base_branch) => base_branch,
-            _ => config
-                .new_github_branch(&config.get_base_branch_name(&jj.get_all_ref_names()?, title)),
+            _ => claim_branch(jj, config, claimed_branches, |taken| {
+                config.get_base_branch_name(taken, title)
+            })?,
         };
 
         (
@@ -1554,6 +1966,7 @@ async fn diff_impl(
     // because a change that ends the run based on the one below it is part of
     // the stack whether or not this run was what put it there.
     let based_on = chain_link(linear_base, base_branch.as_ref());
+    let chained = is_chained(linear_base, base_branch.as_ref());
 
     // Whether this run moves the pull request onto a different base branch.
     //
@@ -1572,7 +1985,7 @@ async fn diff_impl(
 
     // The pull request the change ends the run with. One this run is opening
     // has no number until GitHub answers with one, below.
-    let mut pull_request_number = local_commit.pull_request_number;
+    let pull_request_number = local_commit.pull_request_number;
 
     // Under [`BaseStrategy::LinearRebase`] the branch is not written past but
     // rebuilt: the change's own commits are replayed onto whatever the base
@@ -1698,10 +2111,15 @@ async fn diff_impl(
                 reviewers: all_reviewers,
             })
         };
-    } else {
-        let mut cmd = jj.git_command();
-        cmd.arg("push").arg("--atomic").arg("--no-verify");
+    }
 
+    // Nothing below this point is done here: the run's one push, and what it
+    // asks of GitHub afterwards, wait until every change has been planned —
+    // see [`apply`]. What this change contributes to them is worked out now.
+    let mut push = Push::default();
+    let mut work = Work::Nothing;
+
+    if !opts.dry_run {
         // A branch whose commits were replayed no longer descends from what the
         // remote has, so this push cannot be a fast-forward. The lease names the
         // commit GitHub reported when this run read the pull request, so a push
@@ -1710,22 +2128,19 @@ async fn diff_impl(
         // quietly winning. Only the head branch is leased: a base commit goes to
         // a branch that is written past, never rewritten.
         if rebuilt.as_ref().is_some_and(|rebuilt| rebuilt.rewritten) {
-            cmd.arg(format!(
+            push.leases.push(format!(
                 "--force-with-lease={}:{}",
                 pull_request_branch.on_github(),
                 pr_head_oid
             ));
         }
 
-        cmd.arg("--").arg(&config.remote_name).arg(format!(
-            "{}:{}",
-            pr_commit,
-            pull_request_branch.on_github()
-        ));
+        push.refspecs
+            .push(format!("{}:{}", pr_commit, pull_request_branch.on_github()));
 
         // Where this run prepared a new commit for a base branch, that goes in
         // the same push. Case 0 builds no such commit — the base is the branch
-        // below, which its own push moved — so the branch here is either one
+        // below, which the run's push moves — so the branch here is either one
         // generated for this pull request or one jj-spr did not make at all,
         // which it writes to as it did before there were base strategies. See
         // [`may_push_base_commit_to`], which draws that line.
@@ -1741,14 +2156,14 @@ async fn diff_impl(
                 .as_ref()
                 .filter(|scaffold| scaffold.branch().branch_name() == base_branch.branch_name())
             {
-                cmd.arg(format!(
+                push.leases.push(format!(
                     "--force-with-lease={}:{}",
                     base_branch.on_github(),
                     scaffold.at()
                 ));
             }
 
-            cmd.arg(format!(
+            push.refspecs.push(format!(
                 "{}:{}",
                 base_branch_commit,
                 base_branch.on_github()
@@ -1777,209 +2192,50 @@ async fn diff_impl(
             }
 
             // Things we want to update in the Pull Request on GitHub
-            let mut pull_request_updates: PullRequestUpdate = Default::default();
+            let mut updates: PullRequestUpdate = Default::default();
 
             if opts.update_message {
-                pull_request_updates.update_message(&pull_request, message);
+                updates.update_message(&pull_request, message);
             }
 
-            // Push the new commit onto the Pull Request branch (and also the new
-            // base commit, if we added that to cmd above). It comes before both
-            // of the branches below because either may ask GitHub to diff the
-            // pull request against a different base, and the head branch — with
-            // any base branch this run built for it — has to be on the remote in
-            // the state that base assumes before that is asked for.
-            run_command(&mut cmd)
-                .await
-                .reword("git push failed".to_string())?;
-
-            // GitHub refuses to change the base of a pull request that is in a
-            // stack, so any stack holding this one has to go first. Every path
-            // below that sends a base does so only when `retargeted`, so asking
-            // here rather than at each of them is what stops the condition
-            // drifting from the calls it has to precede; see where `retargeted`
-            // is worked out for why one predicate covers all of them.
-            if retargeted {
-                dissolve_any_stack_holding(
-                    stacks,
-                    gh,
-                    pull_request.number,
-                    DissolveReason::ToMoveABase,
-                )
-                .await?;
-            }
-
-            // The branch the pull request ends this run based on, named before
-            // the branches below take `base_branch` apart, because what becomes
-            // of a repair's scaffold is settled after them and by this.
-            let final_base = base_branch
-                .as_ref()
-                .unwrap_or(&config.master_ref)
-                .branch_name()
-                .to_string();
-
-            if let Some(base_branch) = base_branch {
-                // We are using a base branch.
-
-                // A base branch of ours that the Pull Request is moving off —
-                // which is what a stack migrating to `spr.baseStrategy =
-                // linear` does — is nobody's once it has moved, so it goes.
-                // Retargeting and deleting have to happen in that order and the
-                // retarget has to be confirmed first, which is why this does not
-                // go through `pull_request_updates` with everything else.
-                let obsolete_base = old_base.as_ref().filter(|old| {
-                    old.branch_name() != base_branch.branch_name()
-                        && config.is_synthetic_base_branch(old.branch_name())
-                });
-
-                if let Some(obsolete_base) = obsolete_base {
-                    let deleted = gh
-                        .retarget_pull_request(pull_request.number, &base_branch, obsolete_base)
-                        .await?;
-
-                    output(
-                        "🎯",
-                        &format!(
-                            "Retargeted Pull Request #{} to {}",
-                            pull_request.number,
-                            base_branch.branch_name()
-                        ),
-                    )?;
-
-                    if deleted {
-                        output("🗑️", &format!("Deleted {}", obsolete_base.branch_name()))?;
-                    }
-                } else if pull_request.base.branch_name() != base_branch.branch_name() {
-                    // If the Pull Request's base is not set to the base branch
-                    // yet, change that now.
-                    pull_request_updates.base = Some(base_branch.branch_name().to_string());
-                }
-            } else {
-                // The Pull Request is against the master branch (or we are
-                // retargeting it to master), so there was no base branch of
-                // ours in the push above. There may still be one it is moving
-                // off: retarget it to master and, where that branch was ours,
-                // take it away — in that order, because a base branch deleted
-                // while the pull request still points at it closes the pull
-                // request.
-                if let Some(ref old_base) = old_base {
-                    let deleted = gh
-                        .retarget_to_master_branch(pull_request.number, old_base)
-                        .await?;
-
-                    output(
-                        "🎯",
-                        &format!(
-                            "Retargeted Pull Request #{} to {}",
-                            pull_request.number,
-                            config.master_ref.branch_name()
-                        ),
-                    )?;
-
-                    if deleted {
-                        output("🗑️", &format!("Deleted {}", old_base.branch_name()))?;
-                    }
-                }
-            }
-
-            if !pull_request_updates.is_empty() {
-                gh.update_pull_request(pull_request.number, pull_request_updates)
-                    .await?;
-            }
-
-            // The branch a repair put back is the repair's to take away, and now
-            // is when it may go: the retargeting above is done and GitHub has
-            // confirmed it, so nothing points at the branch any more and taking
-            // it away closes nothing. A branch this run went on to make the
-            // pull request's real base is not a scaffold any more and stays.
-            //
-            // A run that fails between the repair and here leaves the branch
-            // behind, and deliberately so — it is the base of an open pull
-            // request by then, and taking it away would close the pull request
-            // this run has just put back. It is left for the next run to
-            // retarget off and delete, or for `jj spr cleanup` to sweep once
-            // nothing is based on it.
-            if let Some(scaffold) = scaffold.take() {
-                if scaffold.branch().branch_name() == final_base {
-                    // Kept, and deliberately not reported: the branch is where
-                    // the pull request lives now, so there is nothing left of
-                    // the repair to say.
-                } else {
-                    let name = scaffold.branch().branch_name().to_string();
-
-                    if scaffold.take_away(gh).await? {
-                        output("🗑️", &format!("Deleted {name}"))?;
-                    }
-                }
-            }
+            work = Work::Update(Box::new(Update {
+                pull_request,
+                retargeted,
+                base_branch: base_branch.clone(),
+                old_base,
+                updates,
+                scaffold: scaffold.take(),
+            }));
         } else {
-            // We are creating a new Pull Request.
-
-            // Push the pull request branch and the base branch if present.
-            //
-            // Deliberately a second copy of the push rather than one hoisted
-            // above `if let Some(pull_request)`: hoisting it would put the push
-            // ahead of the "updating Pull Request #N" line the other branch
-            // prints first. Nothing else holds it here — a pull request that
-            // does not exist yet is in no stack, so the unstacking the other
-            // branch does after its push has nothing to do on this side.
-            run_command(&mut cmd)
-                .await
-                .reword("git push failed".to_string())?;
-
-            // Then call GitHub to create the Pull Request.
-            let created = gh
-                .create_pull_request(
-                    message,
-                    base_branch
-                        .as_ref()
-                        .unwrap_or(&config.master_ref)
-                        .branch_name()
-                        .to_string(),
-                    pull_request_branch.branch_name().to_string(),
-                    opts.draft,
-                )
-                .await?;
-
-            pull_request_number = Some(created);
-            let pull_request_url = config.pull_request_url(created);
-
-            output(
-                "✨",
-                &format!(
-                    "Created new Pull Request #{}: {}",
-                    created, &pull_request_url
-                ),
-            )?;
-
-            message.insert(MessageSection::PullRequest, pull_request_url);
-            local_commit.message_changed = true;
-
-            let result = gh.request_reviewers(created, requested_reviewers).await;
-            match result {
-                Ok(()) => (),
-                Err(error) => {
-                    output("⚠️", "Requesting reviewers failed")?;
-                    for message in error.messages() {
-                        output("  ", message)?;
-                    }
-                }
-            }
+            work = Work::Create {
+                base: base_branch
+                    .as_ref()
+                    .unwrap_or(&config.master_ref)
+                    .branch_name()
+                    .to_string(),
+                head: pull_request_branch.branch_name().to_string(),
+                requested_reviewers,
+            };
         }
     }
 
-    // `pr_commit` is where the pull request branch now points — or would, on a
+    // `pr_commit` is where the pull request branch will point — or would, on a
     // dry run, where it still points, which is enough for the change above to
     // report the branch it would be based on.
-    Ok(PushedChange {
-        local_oid: local_commit.oid,
-        head_oid: pr_commit,
-        branch: pull_request_branch,
-        pushed_as_cherry_pick,
-        behind,
-        pull_request_number,
-        based_on,
-        retargeted,
+    Ok(Planned {
+        pushed: PushedChange {
+            local_oid: local_commit.oid,
+            head_oid: pr_commit,
+            branch: pull_request_branch,
+            pushed_as_cherry_pick,
+            behind,
+            pull_request_number,
+            based_on,
+            chained,
+            retargeted,
+        },
+        push,
+        work,
     })
 }
 
@@ -2008,13 +2264,17 @@ async fn update_stack_sections(
     stack_base_oid: Oid,
     stack_top_change_id: &str,
 ) -> Result<()> {
-    for (number, update, _) in
-        plan_stack_sections(jj, gh, config, stack_base_oid, stack_top_change_id).await?
-    {
-        gh.update_pull_request(number, update).await?;
-    }
+    let planned = plan_stack_sections(jj, gh, config, stack_base_oid, stack_top_change_id).await?;
 
-    Ok(())
+    // Sent together: each one touches only its own pull request's body.
+    futures::future::join_all(
+        planned
+            .into_iter()
+            .map(|(number, update, _)| gh.update_pull_request(number, update)),
+    )
+    .await
+    .into_iter()
+    .collect()
 }
 
 /// Work out which pull requests in the stack need their section rewritten.
@@ -2431,6 +2691,7 @@ mod tests {
             behind: false,
             pull_request_number: Some(41),
             based_on: None,
+            chained: false,
             retargeted: false,
         }
     }

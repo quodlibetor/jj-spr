@@ -38,10 +38,10 @@ use jj_spr::{
     error::{Error, Result},
     github::{
         AsyncMerge, GitHubApi, GitHubBranch, GitHubRule, MergeQueue, MergeQueueEntry,
-        MergeRequirements, PullRequest, PullRequestMergeability, PullRequestRequestReviewers,
-        PullRequestState, PullRequestUpdate, QueuedPullRequest, Stack, StackApiError, StackBase,
-        StackGitRef, StackPullRequest, StackPullRequestState, StackResult, StackedPullRequest,
-        UnstackOutcome, base_branch_to_take_away,
+        MergeRequirements, NewPullRequest, PullRequest, PullRequestMergeability,
+        PullRequestRequestReviewers, PullRequestState, PullRequestUpdate, QueuedPullRequest, Stack,
+        StackApiError, StackBase, StackGitRef, StackPullRequest, StackPullRequestState,
+        StackResult, StackedPullRequest, UnstackOutcome, base_branch_to_take_away,
     },
     jj::Jujutsu,
     message::MessageSectionsMap,
@@ -164,6 +164,11 @@ struct FakeGitHub {
     /// commit it reports.
     remote: PathBuf,
     state: RefCell<FakeState>,
+    /// How long every request to GitHub takes, where a test asks for that. Paired
+    /// with a paused clock, it turns the time a run takes into a count of the
+    /// round trips it waits on one after another — which is what a run's wait is
+    /// made of, and what requests sent together do not add to.
+    latency: std::cell::Cell<Option<std::time::Duration>>,
 }
 
 impl FakeGitHub {
@@ -176,6 +181,19 @@ impl FakeGitHub {
                 next_stack_number: 100,
                 ..Default::default()
             }),
+            latency: Default::default(),
+        }
+    }
+
+    /// Make every request take `latency`, from here on.
+    fn with_latency(&self, latency: std::time::Duration) {
+        self.latency.set(Some(latency));
+    }
+
+    /// Wait as a request to GitHub would.
+    async fn round_trip(&self) {
+        if let Some(latency) = self.latency.get() {
+            tokio::time::sleep(latency).await;
         }
     }
 
@@ -440,6 +458,41 @@ impl FakeGitHub {
     /// rule refused, and the rule is a value the contract suite has to account
     /// for. A message alone would be a claim about GitHub with nothing keeping it
     /// true.
+    /// Open a pull request, as GitHub does whichever way it is asked.
+    fn open_pull_request(
+        &self,
+        message: &MessageSectionsMap,
+        base_ref_name: String,
+        head_ref_name: String,
+        draft: bool,
+    ) -> Result<u64> {
+        let mut state = self.state.borrow_mut();
+        let number = state.next_number;
+        state.next_number += 1;
+
+        state.pull_requests.push(FakePullRequest {
+            number,
+            base: base_ref_name.clone(),
+            head: head_ref_name.clone(),
+            title: message
+                .get(&jj_spr::message::MessageSection::Title)
+                .cloned()
+                .unwrap_or_default(),
+            sections: message.clone(),
+            state: PullRequestState::Open,
+            head_oid_when_closed: None,
+            draft,
+            merged: None,
+        });
+        state.calls.push(Call::Created {
+            number,
+            base: base_ref_name,
+            head: head_ref_name,
+        });
+
+        Ok(number)
+    }
+
     /// One pull request as the real client reports it.
     fn read_pull_request(&self, number: u64) -> Result<PullRequest> {
         let pull_request = self
@@ -588,7 +641,9 @@ impl FakeGitHub {
 
 impl GitHubApi for FakeGitHub {
     async fn get_pull_requests(&self, numbers: &[u64]) -> Result<Vec<PullRequest>> {
+        // The real client asks nothing of GitHub for no pull requests.
         if !numbers.is_empty() {
+            self.round_trip().await;
             self.state.borrow_mut().reads += 1;
         }
 
@@ -599,9 +654,33 @@ impl GitHubApi for FakeGitHub {
     }
 
     async fn get_pull_request(&self, number: u64) -> Result<PullRequest> {
+        self.round_trip().await;
         self.state.borrow_mut().reads += 1;
 
         self.read_pull_request(number)
+    }
+
+    /// One at a time and in order, which is what GitHub does with the fields of
+    /// one mutation: they are executed serially, as GraphQL requires. One round
+    /// trip for all of them, as the real client's one request is — and none for
+    /// none, since the real client sends nothing then.
+    async fn create_pull_requests(&self, new: &[NewPullRequest<'_>]) -> Result<Vec<Result<u64>>> {
+        if new.is_empty() {
+            return Ok(Vec::new());
+        }
+        self.round_trip().await;
+
+        Ok(new
+            .iter()
+            .map(|pull_request| {
+                self.open_pull_request(
+                    pull_request.message,
+                    pull_request.base_ref_name.clone(),
+                    pull_request.head_ref_name.clone(),
+                    pull_request.draft,
+                )
+            })
+            .collect())
     }
 
     async fn create_pull_request(
@@ -611,34 +690,13 @@ impl GitHubApi for FakeGitHub {
         head_ref_name: String,
         draft: bool,
     ) -> Result<u64> {
-        let mut state = self.state.borrow_mut();
-        let number = state.next_number;
-        state.next_number += 1;
+        self.round_trip().await;
 
-        state.pull_requests.push(FakePullRequest {
-            number,
-            base: base_ref_name.clone(),
-            head: head_ref_name.clone(),
-            title: message
-                .get(&jj_spr::message::MessageSection::Title)
-                .cloned()
-                .unwrap_or_default(),
-            sections: message.clone(),
-            state: PullRequestState::Open,
-            head_oid_when_closed: None,
-            draft,
-            merged: None,
-        });
-        state.calls.push(Call::Created {
-            number,
-            base: base_ref_name,
-            head: head_ref_name,
-        });
-
-        Ok(number)
+        self.open_pull_request(message, base_ref_name, head_ref_name, draft)
     }
 
     async fn update_pull_request(&self, number: u64, updates: PullRequestUpdate) -> Result<()> {
+        self.round_trip().await;
         if let Some(base) = &updates.base {
             self.set_base(number, base)?;
         }
@@ -692,6 +750,7 @@ impl GitHubApi for FakeGitHub {
     /// repair put a base branch back at whatever commit suits and never fetch
     /// the one that was there.
     async fn reopen_pull_request(&self, number: u64) -> Result<()> {
+        self.round_trip().await;
         let pull_request = self
             .state
             .borrow()
@@ -752,10 +811,12 @@ impl GitHubApi for FakeGitHub {
     }
 
     async fn remote_branch_exists(&self, branch: &GitHubBranch) -> Result<bool> {
+        self.round_trip().await;
         Ok(!self.tip(branch.branch_name()).is_zero())
     }
 
     async fn create_remote_branch(&self, branch: &GitHubBranch, oid: git2::Oid) -> Result<()> {
+        self.round_trip().await;
         let repo = git2::Repository::open(&self.remote).expect("the remote repository");
 
         // Not forced, as the real one is not: a branch that is already there
@@ -781,6 +842,7 @@ impl GitHubApi for FakeGitHub {
     }
 
     async fn delete_remote_branch(&self, branch: &GitHubBranch) -> Result<bool> {
+        self.round_trip().await;
         Ok(self.delete_branch(branch))
     }
 
@@ -790,6 +852,7 @@ impl GitHubApi for FakeGitHub {
         new_base: &GitHubBranch,
         old_base: &GitHubBranch,
     ) -> Result<bool> {
+        self.round_trip().await;
         self.set_base(number, new_base.branch_name())?;
         self.state.borrow_mut().calls.push(Call::Retargeted {
             number,
@@ -812,6 +875,7 @@ impl GitHubApi for FakeGitHub {
         number: u64,
         old_base: &GitHubBranch,
     ) -> Result<bool> {
+        self.round_trip().await;
         let master = self.config.master_ref.clone();
 
         self.retarget_pull_request(number, &master, old_base).await
@@ -822,14 +886,17 @@ impl GitHubApi for FakeGitHub {
         _number: u64,
         _reviewers: PullRequestRequestReviewers,
     ) -> Result<()> {
+        self.round_trip().await;
         Ok(())
     }
 
     async fn get_open_stack_for_pull_request(&self, number: u64) -> StackResult<Option<Stack>> {
+        self.round_trip().await;
         Ok(self.stack_holding(number))
     }
 
     async fn create_stack(&self, pull_requests: &[u64]) -> StackResult<Stack> {
+        self.round_trip().await;
         if pull_requests.len() < 2 {
             return Err(StackApiError::TooFewPullRequests);
         }
@@ -872,6 +939,7 @@ impl GitHubApi for FakeGitHub {
     }
 
     async fn add_to_stack(&self, stack_number: u64, pull_requests: &[u64]) -> StackResult<Stack> {
+        self.round_trip().await;
         let mut state = self.state.borrow_mut();
 
         let Some(position) = state
@@ -901,6 +969,7 @@ impl GitHubApi for FakeGitHub {
     }
 
     async fn get_stack(&self, stack_number: u64) -> StackResult<Stack> {
+        self.round_trip().await;
         let state = self.state.borrow();
         let stack = state
             .stacks
@@ -915,6 +984,7 @@ impl GitHubApi for FakeGitHub {
         &self,
         base: &GitHubBranch,
     ) -> Result<Vec<StackedPullRequest>> {
+        self.round_trip().await;
         Ok(self
             .state
             .borrow()
@@ -932,6 +1002,7 @@ impl GitHubApi for FakeGitHub {
     }
 
     async fn get_pull_request_mergeability(&self, number: u64) -> Result<PullRequestMergeability> {
+        self.round_trip().await;
         let state = self.state.borrow();
         let pull_request = state
             .pull_requests
@@ -949,6 +1020,7 @@ impl GitHubApi for FakeGitHub {
     }
 
     async fn get_merge_queue(&self, _branch_name: &str) -> Result<Option<MergeQueue>> {
+        self.round_trip().await;
         Ok(self.state.borrow().merge_queue.clone())
     }
 
@@ -957,6 +1029,7 @@ impl GitHubApi for FakeGitHub {
         node_id: &str,
         _head_oid: git2::Oid,
     ) -> Result<MergeQueueEntry> {
+        self.round_trip().await;
         // The node id is how the real client addresses a pull request over
         // GraphQL; the fake mints them as `PR_fake<number>`, so this is the one
         // place that has to read one back.
@@ -979,6 +1052,7 @@ impl GitHubApi for FakeGitHub {
     }
 
     async fn get_queued_pull_request(&self, number: u64) -> Result<QueuedPullRequest> {
+        self.round_trip().await;
         let state = self.state.borrow();
         let pull_request = state
             .pull_requests
@@ -1003,6 +1077,7 @@ impl GitHubApi for FakeGitHub {
         message: String,
         head_oid: git2::Oid,
     ) -> Result<Option<git2::Oid>> {
+        self.round_trip().await;
         // GitHubRule::MergingAStackedPullRequestNeedsTheAsyncEndpoint — the
         // ordinary endpoint refuses a member of a stack, which is why `land`
         // dissolves the stack even when it moves no base.
@@ -1038,6 +1113,7 @@ impl GitHubApi for FakeGitHub {
     }
 
     async fn merge_pull_request_async(&self, number: u64) -> StackResult<AsyncMerge> {
+        self.round_trip().await;
         self.state
             .borrow_mut()
             .calls
@@ -1105,6 +1181,7 @@ impl GitHubApi for FakeGitHub {
     }
 
     async fn unstack(&self, stack_number: u64) -> StackResult<UnstackOutcome> {
+        self.round_trip().await;
         let mut state = self.state.borrow_mut();
 
         let Some(position) = state
@@ -1989,6 +2066,165 @@ async fn reading_the_pull_requests_takes_the_same_requests_however_tall_the_stac
 
     assert_eq!(short, 2, "one read before pushing, one for the sections");
     assert_eq!(tall, short, "a taller stack should not make more requests");
+}
+
+/// How long a run waits on GitHub does not grow with the stack. Every request to
+/// the fake takes the same time on a paused clock, so the time a run takes is the
+/// number of round trips it waits on one after another; requests sent together
+/// count once. Each case is run over a short stack and a tall one, which must
+/// come out the same.
+///
+/// The branches are pushed for real, in one push, and a push takes no time on
+/// this clock — so this pins what is asked of GitHub, not of git.
+#[tokio::test(start_paused = true)]
+async fn a_run_waits_on_github_as_long_however_tall_the_stack() {
+    const LATENCY: std::time::Duration = std::time::Duration::from_millis(100);
+
+    #[derive(Clone, Copy, Debug)]
+    enum Case {
+        /// Opening every pull request, each with a stack section.
+        Open,
+        /// Pushing an amendment to every pull request.
+        Amend,
+        /// Opening every pull request and registering them as a GitHub stack.
+        RegisterAStack,
+        /// Moving every pull request off its synthetic base branch onto the one
+        /// below, which retargets each one and deletes its old base.
+        MigrateToLinear,
+    }
+
+    async fn rounds(case: Case, height: usize) -> u128 {
+        let titles: Vec<String> = (1..=height)
+            .map(|position| format!("rounds {case:?} {height} {position}"))
+            .collect();
+        let titles: Vec<&str> = titles.iter().map(String::as_str).collect();
+
+        let local = Local::new();
+        let (first, second) = match case {
+            Case::Open | Case::Amend => (
+                local.config(BaseStrategy::LinearRebase, StackDisplay::Section),
+                None,
+            ),
+            Case::RegisterAStack => (
+                local.config(BaseStrategy::LinearRebase, StackDisplay::Github),
+                None,
+            ),
+            Case::MigrateToLinear => (
+                local.config(BaseStrategy::Synthetic, StackDisplay::None),
+                Some(local.config(BaseStrategy::Linear, StackDisplay::None)),
+            ),
+        };
+        let gh = local.github(&first);
+        local.stack(&titles);
+
+        if matches!(case, Case::Amend | Case::MigrateToLinear) {
+            local.diff(&gh, &first).await.expect("the first push");
+        }
+        // A change whose trees are already right is not pushed, so it would not
+        // be migrated either: every change gets something to push.
+        if matches!(case, Case::Amend | Case::MigrateToLinear) {
+            let top = run(
+                "jj",
+                &["log", "-r", "@", "--no-graph", "-T", "change_id"],
+                &local.repo,
+            );
+            for (position, title) in titles.iter().enumerate().rev() {
+                local.write(title, &format!("{title}, amended"));
+                if position > 0 {
+                    run("jj", &["edit", "@-"], &local.repo);
+                }
+            }
+            run("jj", &["edit", top.trim()], &local.repo);
+        }
+
+        gh.with_latency(LATENCY);
+        let started = tokio::time::Instant::now();
+        match case {
+            Case::Open | Case::RegisterAStack => local.diff(&gh, &first).await,
+            Case::Amend => local.amend(&gh, &first, "amend").await,
+            Case::MigrateToLinear => {
+                local
+                    .amend(&gh, second.as_ref().expect("a second config"), "migrate")
+                    .await
+            }
+        }
+        .expect("the run under test");
+
+        started.elapsed().as_millis() / LATENCY.as_millis()
+    }
+
+    for case in [
+        Case::Open,
+        Case::Amend,
+        Case::RegisterAStack,
+        Case::MigrateToLinear,
+    ] {
+        let short = rounds(case, 2).await;
+        let tall = rounds(case, 5).await;
+
+        assert!(
+            short > 0,
+            "{case:?}: the run should have asked GitHub something"
+        );
+        assert_eq!(
+            tall, short,
+            "{case:?}: a stack of 5 waited on {tall} round trips, a stack of 2 on {short}"
+        );
+    }
+}
+
+/// A run that cannot plan one of its changes pushes none of them: every change
+/// is planned before anything is pushed, so a change refused at the top of the
+/// stack leaves the ones below it unpushed too, rather than leaving the stack
+/// half-pushed.
+#[tokio::test]
+async fn a_change_that_cannot_be_planned_stops_the_whole_run_before_anything_is_pushed() {
+    let local = Local::new();
+    let config = local.config(BaseStrategy::LinearRebase, StackDisplay::Section);
+    let gh = local.github(&config);
+
+    local.stack(&["planned bottom", "planned middle"]);
+    // A change with no title cannot have a pull request opened for it.
+    run("jj", &["new", "-m", ""], &local.repo);
+    local.write("untitled", "untitled");
+
+    local
+        .diff(&gh, &config)
+        .await
+        .expect_err("a change with no title should be refused");
+
+    assert_eq!(
+        gh.calls(),
+        vec![],
+        "nothing should have been asked of GitHub"
+    );
+    assert_eq!(
+        local.spr_branches(),
+        Vec::<String>::new(),
+        "nothing should have been pushed"
+    );
+}
+
+/// Two changes with the same title opened in one run get branches of their own.
+/// The branches are pushed together at the end of the run, so the second change
+/// cannot learn that the first one's name is taken from the remote — the run has
+/// to remember it.
+#[tokio::test]
+async fn two_new_changes_with_one_title_get_two_branches() {
+    let local = Local::new();
+    let config = local.config(BaseStrategy::LinearRebase, StackDisplay::None);
+    let gh = local.github(&config);
+
+    local.stack(&["same title", "same title"]);
+    local.write("same title", "same title, again");
+    local.diff(&gh, &config).await.expect("the push");
+
+    assert_ne!(gh.head_of(1), gh.head_of(2));
+    assert_eq!(
+        gh.base_of(2),
+        gh.head_of(1),
+        "the top should be based on the bottom"
+    );
 }
 
 /// Moving a stacked pull request's base takes it out of its GitHub stack first.

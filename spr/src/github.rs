@@ -113,6 +113,15 @@ pub enum ReviewStatus {
     Rejected,
 }
 
+/// A pull request to open, as [`GitHub::create_pull_requests`] takes it.
+#[derive(Debug, Clone)]
+pub struct NewPullRequest<'a> {
+    pub message: &'a MessageSectionsMap,
+    pub base_ref_name: String,
+    pub head_ref_name: String,
+    pub draft: bool,
+}
+
 #[derive(serde::Serialize, Default, Debug)]
 pub struct PullRequestUpdate {
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -398,6 +407,41 @@ fn pull_request_selection() -> &'static str {
     }
 
     unreachable!("PullRequestQuery's braces balance")
+}
+
+/// The alias the `index`th pull request is opened under in
+/// [`create_pull_requests_mutation_text`].
+fn create_pull_request_alias(index: usize) -> String {
+    format!("p{index}")
+}
+
+/// A mutation opening `count` pull requests, each from a variable of its own.
+///
+/// Put together at run time, so `graphql_client` never sees it; the text it
+/// comes out as for two pull requests is checked in as
+/// `src/gql/create_pull_requests_mutation.graphql`, which `graphql_client`
+/// checks against GitHub's schema when the tests compile, and a test holds the
+/// two to each other.
+fn create_pull_requests_mutation_text(count: usize) -> String {
+    let declarations = (0..count)
+        .map(|index| {
+            format!(
+                "${}: CreatePullRequestInput!",
+                create_pull_request_alias(index)
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(", ");
+    let fields: String = (0..count)
+        .map(|index| {
+            format!(
+                "  {a}: createPullRequest(input: ${a}) {{\n    pullRequest {{\n      number\n    }}\n  }}\n",
+                a = create_pull_request_alias(index)
+            )
+        })
+        .collect();
+
+    format!("mutation CreatePullRequests({declarations}) {{\n{fields}}}\n")
 }
 
 /// "PR #1" or "PRs #1, #2", for an error about reading them.
@@ -846,6 +890,133 @@ impl GitHub {
             .number;
 
         Ok(number)
+    }
+
+    /// Open every one of `new`, in one request, answering with each one's
+    /// number or why it was not opened, in the order given.
+    ///
+    /// One GraphQL document with a `createPullRequest` per pull request. The
+    /// fields of a mutation are executed one after another, in the order they
+    /// are written, so the pull requests are numbered in the order given —
+    /// bottom of a stack first — just as opening them one at a time did. A
+    /// field that fails does not stop the ones after it, which is why the
+    /// answer is one result per pull request: one that was opened has to be
+    /// recorded locally even when its neighbour was refused, or the next run
+    /// would open it again.
+    pub async fn create_pull_requests(
+        &self,
+        new: &[NewPullRequest<'_>],
+    ) -> Result<Vec<Result<u64>>> {
+        if new.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        #[derive(Deserialize)]
+        struct RepositoryData {
+            repository: Option<RepositoryId>,
+        }
+        #[derive(Deserialize)]
+        struct RepositoryId {
+            id: String,
+        }
+
+        let repository: Response<RepositoryData> = self
+            .post_graphql(
+                "query RepositoryId($owner: String!, $name: String!) { \
+                 repository(owner: $owner, name: $name) { id } }",
+                "RepositoryId",
+                serde_json::json!({
+                    "owner": self.config.owner,
+                    "name": self.config.repo,
+                }),
+            )
+            .await?;
+        let repository_id = repository
+            .data
+            .and_then(|data| data.repository)
+            .ok_or_else(|| Error::new("failed to find repository"))?
+            .id;
+
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Created {
+            pull_request: Option<Number>,
+        }
+        #[derive(Deserialize)]
+        struct Number {
+            number: u64,
+        }
+
+        let alias = create_pull_request_alias;
+        let variables: serde_json::Map<String, serde_json::Value> = new
+            .iter()
+            .enumerate()
+            .map(|(index, pull_request)| {
+                (
+                    alias(index),
+                    serde_json::json!({
+                        "repositoryId": repository_id,
+                        "baseRefName": pull_request.base_ref_name,
+                        "headRefName": pull_request.head_ref_name,
+                        "title": pull_request
+                            .message
+                            .get(&MessageSection::Title)
+                            .map(|title| &title[..])
+                            .unwrap_or(""),
+                        "body": build_github_body(pull_request.message),
+                        "draft": pull_request.draft,
+                    }),
+                )
+            })
+            .collect();
+
+        let response: Response<HashMap<String, Option<Created>>> = self
+            .post_graphql(
+                &create_pull_requests_mutation_text(new.len()),
+                "CreatePullRequests",
+                serde_json::Value::Object(variables),
+            )
+            .await?;
+
+        let mut created = response.data.unwrap_or_default();
+        let errors = response.errors.unwrap_or_default();
+
+        Ok(new
+            .iter()
+            .enumerate()
+            .map(|(index, pull_request)| {
+                let alias = alias(index);
+
+                if let Some(number) = created
+                    .remove(&alias)
+                    .flatten()
+                    .and_then(|created| created.pull_request)
+                {
+                    return Ok(number.number);
+                }
+
+                // An error GitHub did not place against any one field is about
+                // the request as a whole, and so about this pull request too.
+                let reasons: Vec<String> = errors
+                    .iter()
+                    .filter(|error| match error.path.as_deref() {
+                        Some([graphql_client::PathFragment::Key(key), ..]) => *key == alias,
+                        _ => true,
+                    })
+                    .map(|error| error.message.clone())
+                    .collect();
+
+                let mut error = Error::new(format!(
+                    "opening a pull request for {} failed",
+                    pull_request.head_ref_name
+                ));
+                for reason in reasons {
+                    error.push(reason);
+                }
+
+                Err(error)
+            })
+            .collect())
     }
 
     pub async fn update_pull_request(&self, number: u64, updates: PullRequestUpdate) -> Result<()> {
@@ -1557,6 +1728,28 @@ mod tests {
     // Note this useful idiom: importing names from outer (for mod tests) scope.
     use super::*;
     use crate::message::{build_commit_message, build_stack_section};
+
+    /// Checked against GitHub's schema by `graphql_client` when the tests
+    /// compile, which is the only check the run-time text gets short of
+    /// GitHub itself.
+    #[derive(GraphQLQuery)]
+    #[graphql(
+        schema_path = "src/gql/schema.docs.graphql",
+        query_path = "src/gql/create_pull_requests_mutation.graphql",
+        response_derives = "Debug"
+    )]
+    // Never built: only the derive's compile-time check and its `QUERY` are
+    // wanted.
+    #[allow(dead_code)]
+    struct CreatePullRequests;
+
+    #[test]
+    fn the_mutation_opening_pull_requests_is_the_one_checked_against_the_schema() {
+        assert_eq!(
+            create_pull_requests_mutation_text(2),
+            create_pull_requests::QUERY
+        );
+    }
 
     #[test]
     fn the_batched_query_asks_each_pull_request_what_the_single_one_does() {

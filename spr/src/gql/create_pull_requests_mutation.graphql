@@ -1,0 +1,12 @@
+mutation CreatePullRequests($p0: CreatePullRequestInput!, $p1: CreatePullRequestInput!) {
+  p0: createPullRequest(input: $p0) {
+    pullRequest {
+      number
+    }
+  }
+  p1: createPullRequest(input: $p1) {
+    pullRequest {
+      number
+    }
+  }
+}
