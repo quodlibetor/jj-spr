@@ -212,11 +212,44 @@ pub async fn diff(
     // `below_links` is that chain as the stack registration sees it — without
     // which a change pushed on its own would be a chain of one and would start
     // an island instead of joining the stack it sits on.
-    let (below_links, below) = if integrates_with_neighbours {
-        below_the_run(jj, gh, config, bottom_parent_oid, master_base_oid).await?
+    let below_commits = if integrates_with_neighbours {
+        commits_below_the_run(jj, config, bottom_parent_oid, master_base_oid)?
     } else {
-        (Vec::new(), None)
+        Vec::new()
     };
+
+    // Every pull request the run starts from — the chain below it and its own —
+    // is read in one request before anything is pushed, rather than one at a
+    // time as each change comes up. A run that pushed the change below while
+    // the lookup for the change above it was still in flight could read that
+    // pull request's base as the branch it had just moved, and so measure the
+    // change against its own effects. Under `spr.baseStrategy = linear-rebase`
+    // that is not a stale number but a wrong one: the base is what says where
+    // the change's own commits start, and a branch below that was rewritten
+    // shares no commit with the one the base names.
+    let below_numbers: Vec<u64> = below_commits
+        .iter()
+        .map(|commit| {
+            commit
+                .pull_request_number
+                .expect("`ancestors_below` only returns changes with a pull request")
+        })
+        .collect();
+    let run_numbers: Vec<u64> = prepared_commits
+        .iter()
+        .filter_map(|commit| commit.pull_request_number)
+        .collect();
+    let mut read = gh
+        .get_pull_requests(&[&below_numbers[..], &run_numbers[..]].concat())
+        .await?
+        .into_iter();
+    let below_pull_requests: Vec<PullRequest> = read.by_ref().take(below_numbers.len()).collect();
+    let pull_requests: Vec<Option<PullRequest>> = prepared_commits
+        .iter()
+        .map(|commit| commit.pull_request_number.and_then(|_| read.next()))
+        .collect();
+
+    let (below_links, below) = below_the_run(jj, &below_commits, below_pull_requests)?;
 
     // A change this run would open a pull request for has no number yet, and a
     // dry run opens nothing, so there is no number to give it. The stack it
@@ -254,6 +287,15 @@ pub async fn diff(
         .draws_the_stack()
         .then(StackSession::new);
 
+    // Which stack each of these pull requests is in, asked about all of them at
+    // once: both the dissolving before a base moves and the registration at the
+    // end would otherwise ask one pull request at a time.
+    if let Some(session) = stacks.as_mut() {
+        session
+            .look_up(gh, &[&below_numbers[..], &run_numbers[..]].concat())
+            .await?;
+    }
+
     // A stack GitHub draws is a stack GitHub offers to merge, and under one of
     // the base strategies that offer destroys the pull requests above the one
     // merged. Said once for the run, before anything is registered.
@@ -261,30 +303,17 @@ pub async fn diff(
         output("⚠️", warning)?;
     }
 
-    // Every pull request is read before the loop pushes anything, rather than
-    // as each change comes up. The lookups still run concurrently, but a run
-    // that pushed the change below while the lookup for the change above it was
-    // still in flight could read that pull request's base as the branch it had
-    // just moved, and so measure the change against its own effects. Under
-    // `spr.baseStrategy = linear-rebase` that is not a stale number but a wrong
-    // one: the base is what says where the change's own commits start, and a
-    // branch below that was rewritten shares no commit with the one the base
-    // names.
-    //
-    // Concurrent on this task rather than spawned onto the runtime, which is
-    // what lets the client be borrowed: a spawned future has to own one, and
-    // owning one is the difference between a client this can be given and one
-    // it has to be handed a clone of. The lookups are network waits, so there
-    // is nothing for another thread to do with them anyway.
-    let pull_requests = futures::future::join_all(prepared_commits.iter().map(|pc| async {
-        match pc.pull_request_number {
-            Some(number) => gh.get_pull_request(number).await.map(Some),
-            None => Ok(None),
-        }
-    }))
-    .await
-    .into_iter()
-    .collect::<Result<Vec<_>>>()?;
+    // The reviewers named by every change that is getting a pull request,
+    // looked up together rather than change by change and name by name.
+    let known_reviewers = look_up_reviewers(
+        config,
+        prepared_commits
+            .iter()
+            .filter(|commit| commit.pull_request_number.is_none())
+            .filter_map(|commit| commit.message.get(&MessageSection::Reviewers))
+            .flat_map(|reviewers| parse_name_list(reviewers)),
+    )
+    .await;
 
     let mut message_on_prompt = "".to_string();
 
@@ -330,6 +359,7 @@ pub async fn diff(
             change_below.as_ref(),
             stacks.as_mut(),
             &stack_changes,
+            &known_reviewers,
         )
         .await;
 
@@ -524,6 +554,50 @@ pub async fn diff(
     result
 }
 
+/// A name in a change's Reviewers section that GitHub knows.
+#[derive(Debug, Clone)]
+enum KnownReviewer {
+    Team { slug: String },
+    User { login: String, name: Option<String> },
+}
+
+/// Look up every one of `names` on GitHub at once, answering with the ones it
+/// knows. A name with a leading `#` is a team of the repository's owner.
+///
+/// A name that is not found is simply missing from the answer, and so is one
+/// whose lookup failed for any other reason: the change naming it is refused
+/// when it comes up, as it was when each name was looked up there.
+async fn look_up_reviewers(
+    config: &crate::config::Config,
+    names: impl Iterator<Item = String>,
+) -> HashMap<String, KnownReviewer> {
+    let names: std::collections::BTreeSet<String> = names.collect();
+
+    futures::future::join_all(names.into_iter().map(|name| async move {
+        let known = match name.strip_prefix('#') {
+            Some(slug) => GitHub::get_github_team((&config.owner).into(), slug.into())
+                .await
+                .ok()
+                .map(|team| KnownReviewer::Team {
+                    slug: team.slug.to_string(),
+                }),
+            None => GitHub::get_github_user(name.clone())
+                .await
+                .ok()
+                .map(|user| KnownReviewer::User {
+                    login: user.login,
+                    name: user.name,
+                }),
+        };
+
+        known.map(|known| (name, known))
+    }))
+    .await
+    .into_iter()
+    .flatten()
+    .collect()
+}
+
 /// A change this run has already dealt with, offered to the change stacked on
 /// top of it as the base its pull request could have.
 ///
@@ -603,12 +677,33 @@ fn descendants_to_push(
     Ok(neighbourhood::descendants_to_push(top, descendants))
 }
 
+/// The changes under the run's bottom whose pull requests [`below_the_run`]
+/// works the chain below out of. `parent_oid` is the local parent of the run's
+/// bottom change.
+fn commits_below_the_run(
+    jj: &crate::jj::Jujutsu,
+    config: &crate::config::Config,
+    parent_oid: Oid,
+    master_base_oid: Oid,
+) -> Result<Vec<crate::jj::PreparedCommit>> {
+    if parent_oid == master_base_oid {
+        // The run starts on the master branch, so there is nothing under it.
+        return Ok(Vec::new());
+    }
+
+    let ancestors = jj
+        .get_prepared_commits_for_revset(config, &format!("({master_base_oid})..({parent_oid})"))?;
+
+    Ok(neighbourhood::ancestors_below(parent_oid, ancestors))
+}
+
 /// The chain of pull requests the run sits on, as `(the chain for the stack
 /// registration, the change to offer the run's bottom as a base)`.
 ///
-/// Nothing here is pushed. `parent_oid` is the local parent of the run's bottom
-/// change, and what comes back describes the pull requests underneath it that
-/// this run builds on but leaves alone.
+/// Nothing here is pushed. `below` is what [`commits_below_the_run`] found, and
+/// `pull_requests` their pull requests, which are read together with the run's
+/// own; what comes back describes the pull requests underneath the run that it
+/// builds on but leaves alone.
 ///
 /// The base is offered only where the pull request below could really serve as
 /// one, which is one question beyond "is there a pull request there":
@@ -632,41 +727,16 @@ fn descendants_to_push(
 /// own, so nothing it pushes is chained to what is below, and registering the
 /// pull requests underneath as a stack would be reshaping a stack this run has
 /// no part in.
-async fn below_the_run(
+fn below_the_run(
     jj: &crate::jj::Jujutsu,
-    gh: &impl crate::github::GitHubApi,
-    config: &crate::config::Config,
-    parent_oid: Oid,
-    master_base_oid: Oid,
+    below: &[crate::jj::PreparedCommit],
+    pull_requests: Vec<PullRequest>,
 ) -> Result<(Vec<ChainLink>, Option<PushedChange>)> {
     let nothing = (Vec::new(), None);
-
-    if parent_oid == master_base_oid {
-        // The run starts on the master branch, so there is nothing under it.
-        return Ok(nothing);
-    }
-
-    let ancestors = jj
-        .get_prepared_commits_for_revset(config, &format!("({master_base_oid})..({parent_oid})"))?;
-    let below = neighbourhood::ancestors_below(parent_oid, ancestors);
 
     let Some(parent) = below.last() else {
         return Ok(nothing);
     };
-
-    // Read together, and before anything is pushed, for the same reason the
-    // run's own pull requests are: a base read after a push could be one this
-    // run had just moved.
-    let pull_requests = futures::future::join_all(below.iter().map(|commit| {
-        let number = commit
-            .pull_request_number
-            .expect("`ancestors_below` only returns changes with a pull request");
-
-        gh.get_pull_request(number)
-    }))
-    .await
-    .into_iter()
-    .collect::<Result<Vec<_>>>()?;
 
     let Some(parent_pull_request) = pull_requests
         .last()
@@ -916,6 +986,7 @@ async fn diff_impl(
     change_below: Option<&PushedChange>,
     stacks: Option<&mut StackSession>,
     stack_changes: &HashMap<u64, StackChange>,
+    known_reviewers: &HashMap<String, KnownReviewer>,
 ) -> Result<PushedChange> {
     // Parsed commit message of the local commit
     let message = &mut local_commit.message;
@@ -1136,37 +1207,34 @@ async fn diff_impl(
         let mut checked_reviewers = Vec::new();
 
         for reviewer in reviewers {
-            // Teams are indicated with a leading #
-            if let Some(slug) = reviewer.strip_prefix('#') {
-                if let Ok(team) = GitHub::get_github_team((&config.owner).into(), slug.into()).await
-                {
-                    requested_reviewers
-                        .team_reviewers
-                        .push(team.slug.to_string());
-
+            match known_reviewers.get(&reviewer) {
+                Some(KnownReviewer::Team { slug }) => {
+                    requested_reviewers.team_reviewers.push(slug.clone());
                     checked_reviewers.push(reviewer);
-                } else {
+                }
+                Some(KnownReviewer::User { login, name }) => {
+                    requested_reviewers.reviewers.push(login.clone());
+                    if let Some(name) = name {
+                        checked_reviewers.push(format!(
+                            "{} ({})",
+                            reviewer.clone(),
+                            remove_all_parens(name)
+                        ));
+                    } else {
+                        checked_reviewers.push(reviewer);
+                    }
+                }
+                None => {
+                    let kind = if reviewer.starts_with('#') {
+                        "team"
+                    } else {
+                        "user"
+                    };
+
                     return Err(Error::new(format!(
-                        "Reviewers field contains unknown team '{}'",
-                        reviewer
+                        "Reviewers field contains unknown {kind} '{reviewer}'"
                     )));
                 }
-            } else if let Ok(user) = GitHub::get_github_user(reviewer.clone()).await {
-                requested_reviewers.reviewers.push(user.login);
-                if let Some(name) = user.name {
-                    checked_reviewers.push(format!(
-                        "{} ({})",
-                        reviewer.clone(),
-                        remove_all_parens(&name)
-                    ));
-                } else {
-                    checked_reviewers.push(reviewer);
-                }
-            } else {
-                return Err(Error::new(format!(
-                    "Reviewers field contains unknown user '{}'",
-                    reviewer
-                )));
             }
         }
 
@@ -1967,14 +2035,16 @@ async fn plan_stack_sections(
         .filter_map(|commit| commit.pull_request_number)
         .collect();
 
+    // One request for the whole stack, however tall it is.
+    let pull_requests = gh.get_pull_requests(&numbers).await?;
+
     let mut planned = Vec::new();
-    for number in &numbers {
+    for (number, pull_request) in numbers.iter().zip(pull_requests) {
         let section = config
             .stack_display
             .writes_a_section()
             .then(|| build_stack_section(&numbers, *number))
             .flatten();
-        let pull_request = gh.get_pull_request(*number).await?;
 
         let mut update = crate::github::PullRequestUpdate::default();
         update.update_stack_section(&pull_request, section.as_deref());

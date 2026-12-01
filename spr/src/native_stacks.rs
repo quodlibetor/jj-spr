@@ -38,7 +38,7 @@
 //! a chain reaching below what a stack already holds cannot be added to it, and
 //! has to dissolve it.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use crate::{
     error::{Error, Result},
@@ -608,6 +608,17 @@ pub struct StackSession {
     /// Stacks a dry run worked out that the run would take apart. Only a dry
     /// run fills this: a real run has already said so as it happened.
     coming_apart: Vec<u64>,
+
+    /// The open stack each pull request was found in, by [`Self::look_up`],
+    /// which asks about a whole run's pull requests at once so that the lookups
+    /// cost one round trip rather than one per pull request. `None` is a pull
+    /// request in no stack.
+    ///
+    /// Kept true for the rest of the run by [`Self::dissolve`], which is the only
+    /// thing that takes a pull request out of a stack before the registration —
+    /// and the registration, which puts pull requests into one, is the run's last
+    /// step and asks nothing afterwards.
+    known: HashMap<u64, Option<Stack>>,
 }
 
 impl StackSession {
@@ -896,10 +907,55 @@ impl StackSession {
         })
     }
 
+    /// Find out which open stack each of `numbers` is in, all at once, so that
+    /// the questions this session goes on to ask about them need no further
+    /// round trip.
+    ///
+    /// Only an optimisation: a pull request not asked about here is looked up
+    /// on its own when it comes up.
+    pub async fn look_up(&mut self, gh: &impl GitHubApi, numbers: &[u64]) -> Result<()> {
+        let unknown: Vec<u64> = numbers
+            .iter()
+            .copied()
+            .filter(|number| !self.known.contains_key(number))
+            .collect::<HashSet<_>>()
+            .into_iter()
+            .collect();
+
+        if self.unsupported || unknown.is_empty() {
+            return Ok(());
+        }
+
+        let answers = futures::future::join_all(
+            unknown
+                .iter()
+                .map(|number| gh.get_open_stack_for_pull_request(*number)),
+        )
+        .await;
+
+        for (number, answer) in unknown.into_iter().zip(answers) {
+            match self.degrade(answer)? {
+                Some(stack) => {
+                    self.known.insert(number, stack);
+                }
+                None => return Ok(()),
+            }
+        }
+
+        Ok(())
+    }
+
     /// The open stack holding pull request `number`.
     async fn open_stack_for(&mut self, gh: &impl GitHubApi, number: u64) -> Result<Lookup> {
         if self.unsupported {
             return Ok(Lookup::Unsupported);
+        }
+
+        if let Some(known) = self.known.get(&number) {
+            return Ok(match known {
+                None => Lookup::Unstacked,
+                Some(stack) => Lookup::Stacked(stack.clone()),
+            });
         }
 
         // Deliberately the open-stack lookup: the unfiltered one goes on
@@ -928,6 +984,22 @@ impl StackSession {
         members: &[u64],
     ) -> Result<()> {
         let outcome = propagate(gh.unstack(stack_number).await)?;
+
+        // Whatever came out of the stack is in none now. A member GitHub kept
+        // is forgotten rather than recorded, so that it is asked about again.
+        for known in self.known.values_mut() {
+            if known
+                .as_ref()
+                .is_some_and(|stack| stack.number == stack_number)
+            {
+                *known = None;
+            }
+        }
+        if let UnstackOutcome::Retained(stack) = &outcome {
+            for number in stack.pull_request_numbers() {
+                self.known.remove(&number);
+            }
+        }
 
         match outcome {
             UnstackOutcome::Dissolved => {

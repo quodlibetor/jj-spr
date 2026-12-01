@@ -169,6 +169,9 @@ pub trait GitHubApi {
     /// See [`GitHub::get_pull_request`].
     fn get_pull_request(&self, number: u64) -> impl Future<Output = Result<PullRequest>>;
 
+    /// See [`GitHub::get_pull_requests`].
+    fn get_pull_requests(&self, numbers: &[u64]) -> impl Future<Output = Result<Vec<PullRequest>>>;
+
     /// See [`GitHub::create_pull_request`].
     fn create_pull_request(
         &self,
@@ -298,6 +301,10 @@ impl GitHubApi for GitHub {
     /// here instead.
     async fn get_pull_request(&self, number: u64) -> Result<PullRequest> {
         self.clone().get_pull_request(number).await
+    }
+
+    async fn get_pull_requests(&self, numbers: &[u64]) -> Result<Vec<PullRequest>> {
+        GitHub::get_pull_requests(self, numbers).await
     }
 
     async fn create_pull_request(

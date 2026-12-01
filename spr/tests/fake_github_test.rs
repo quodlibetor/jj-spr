@@ -141,6 +141,10 @@ struct FakeState {
     pull_requests: Vec<FakePullRequest>,
     stacks: Vec<FakeStack>,
     calls: Vec<Call>,
+    /// How many requests were made to read pull requests, however many pull
+    /// requests each one asked for. Kept apart from `calls`, which records what
+    /// a run changed.
+    reads: usize,
     next_number: u64,
     next_stack_number: u64,
     /// What GitHub says about the requirements the default branch sets. `None`
@@ -193,6 +197,10 @@ impl FakeGitHub {
 
     fn calls(&self) -> Vec<Call> {
         self.state.borrow().calls.clone()
+    }
+
+    fn reads(&self) -> usize {
+        self.state.borrow().reads
     }
 
     /// The base branch of a pull request, by number.
@@ -432,6 +440,39 @@ impl FakeGitHub {
     /// rule refused, and the rule is a value the contract suite has to account
     /// for. A message alone would be a claim about GitHub with nothing keeping it
     /// true.
+    /// One pull request as the real client reports it.
+    fn read_pull_request(&self, number: u64) -> Result<PullRequest> {
+        let pull_request = self
+            .state
+            .borrow()
+            .pull_requests
+            .iter()
+            .find(|pull_request| pull_request.number == number)
+            .cloned()
+            .ok_or_else(|| Error::new(format!("fake GitHub: no Pull Request #{number}")))?;
+
+        Ok(PullRequest {
+            number,
+            node_id: format!("PR_fake{number}"),
+            state: pull_request.state.clone(),
+            title: pull_request.title.clone(),
+            body: Some(jj_spr::message::build_github_body(&pull_request.sections)),
+            sections: pull_request.sections.clone(),
+            base: self.branch(&pull_request.base),
+            head: self.branch(&pull_request.head),
+            // Read off the remote at the moment of the call, exactly as the real
+            // client does: it fetches the two refs and reads them back. A test
+            // that pushes between two calls sees the difference, which is what
+            // makes the "read every pull request before pushing anything" rule
+            // testable at all.
+            base_oid: self.tip(&pull_request.base),
+            head_oid: self.tip(&pull_request.head),
+            merge_commit: None,
+            reviewers: Default::default(),
+            review_status: None,
+        })
+    }
+
     fn refusal(&self, rule: GitHubRule, why: String) -> Error {
         Error::new(format!("fake GitHub ({rule:?}): {why}"))
     }
@@ -546,36 +587,21 @@ impl FakeGitHub {
 }
 
 impl GitHubApi for FakeGitHub {
-    async fn get_pull_request(&self, number: u64) -> Result<PullRequest> {
-        let pull_request = self
-            .state
-            .borrow()
-            .pull_requests
-            .iter()
-            .find(|pull_request| pull_request.number == number)
-            .cloned()
-            .ok_or_else(|| Error::new(format!("fake GitHub: no Pull Request #{number}")))?;
+    async fn get_pull_requests(&self, numbers: &[u64]) -> Result<Vec<PullRequest>> {
+        if !numbers.is_empty() {
+            self.state.borrow_mut().reads += 1;
+        }
 
-        Ok(PullRequest {
-            number,
-            node_id: format!("PR_fake{number}"),
-            state: pull_request.state.clone(),
-            title: pull_request.title.clone(),
-            body: Some(jj_spr::message::build_github_body(&pull_request.sections)),
-            sections: pull_request.sections.clone(),
-            base: self.branch(&pull_request.base),
-            head: self.branch(&pull_request.head),
-            // Read off the remote at the moment of the call, exactly as the real
-            // client does: it fetches the two refs and reads them back. A test
-            // that pushes between two calls sees the difference, which is what
-            // makes the "read every pull request before pushing anything" rule
-            // testable at all.
-            base_oid: self.tip(&pull_request.base),
-            head_oid: self.tip(&pull_request.head),
-            merge_commit: None,
-            reviewers: Default::default(),
-            review_status: None,
-        })
+        numbers
+            .iter()
+            .map(|number| self.read_pull_request(*number))
+            .collect()
+    }
+
+    async fn get_pull_request(&self, number: u64) -> Result<PullRequest> {
+        self.state.borrow_mut().reads += 1;
+
+        self.read_pull_request(number)
     }
 
     async fn create_pull_request(
@@ -1921,6 +1947,48 @@ async fn a_second_run_with_nothing_to_do_changes_nothing() {
         "a run with nothing to do should not touch a pull request: {:?}",
         &gh.calls()[calls_before..]
     );
+}
+
+/// How many requests a run makes to read pull requests does not grow with the
+/// stack: the pull requests a run starts from are read in one request, and the
+/// ones whose stack sections it rewrites afterwards in one more.
+///
+/// The chain below the run is read in the first request too, which is why the
+/// second run here pushes only the top change.
+#[tokio::test]
+async fn reading_the_pull_requests_takes_the_same_requests_however_tall_the_stack() {
+    async fn reads_for(titles: &[&str]) -> usize {
+        let local = Local::new();
+        let config = local.config(BaseStrategy::LinearRebase, StackDisplay::Section);
+        let gh = local.github(&config);
+
+        local.stack(titles);
+        local.diff(&gh, &config).await.expect("the first push");
+
+        for title in titles {
+            local.write(title, &format!("{title}, amended"));
+        }
+        let before = gh.reads();
+        local
+            .diff_with(&gh, &config, &["-r", "@", "-m", "amend"])
+            .await
+            .expect("the second push");
+
+        gh.reads() - before
+    }
+
+    let short = reads_for(&["reads short bottom", "reads short top"]).await;
+    let tall = reads_for(&[
+        "reads tall 1",
+        "reads tall 2",
+        "reads tall 3",
+        "reads tall 4",
+        "reads tall 5",
+    ])
+    .await;
+
+    assert_eq!(short, 2, "one read before pushing, one for the sections");
+    assert_eq!(tall, short, "a taller stack should not make more requests");
 }
 
 /// Moving a stacked pull request's base takes it out of its GitHub stack first.

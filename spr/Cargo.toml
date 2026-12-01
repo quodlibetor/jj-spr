@@ -29,6 +29,7 @@ lazy-regex = "^3.4.1"
 octocrab = { version = "^0.54.0", default-features = false, features = ["jwt-rust-crypto", "rustls", "rustls-aws-lc-rs", "default-client"] }
 reqwest = { version = "^0.13.0", default-features = false, features = ["json", "rustls"] }
 serde = "^1.0.136"
+serde_json = "^1.0"
 tabled = { version = "0.22", features = ["ansi"] }
 textwrap = "0.16.2"
 thiserror = "^2.0.17"

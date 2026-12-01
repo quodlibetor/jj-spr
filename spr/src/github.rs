@@ -336,6 +336,85 @@ pub struct QueuedPullRequest {
     response_derives = "Debug"
 )]
 pub struct PullRequestQuery;
+
+/// The alias the `index`th pull request is asked for under in
+/// [`pull_requests_query_text`].
+fn pull_request_alias(index: usize) -> String {
+    format!("pr{index}")
+}
+
+/// A query asking for each of `numbers` under an alias of its own, with exactly
+/// the selection [`PullRequestQuery`] makes for one — taken out of that query's
+/// text rather than written out again, so that the batched answer deserialises
+/// into the type `graphql_client` generated for the single one and the two
+/// cannot drift apart.
+///
+/// The numbers go into the text rather than into variables because GraphQL has
+/// no list form of `pullRequest`; they are integers, so there is nothing to
+/// escape.
+fn pull_requests_query_text(numbers: &[u64]) -> String {
+    let selection = pull_request_selection();
+    let fields: String = numbers
+        .iter()
+        .enumerate()
+        .map(|(index, number)| {
+            format!(
+                "    {}: pullRequest(number: {number}) {selection}\n",
+                pull_request_alias(index)
+            )
+        })
+        .collect();
+
+    format!(
+        "query PullRequestsQuery($name: String!, $owner: String!) {{\n  \
+         repository(owner: $owner, name: $name) {{\n{fields}  }}\n}}\n"
+    )
+}
+
+/// The braced selection set under `pullRequest(number: $number)` in
+/// [`PullRequestQuery`]'s text.
+fn pull_request_selection() -> &'static str {
+    let query = pull_request_query::QUERY;
+    let field = query
+        .find("pullRequest(number: $number)")
+        .expect("PullRequestQuery asks for a pullRequest by number");
+    let open = field
+        + query[field..]
+            .find('{')
+            .expect("the pullRequest field has a selection");
+
+    let mut depth = 0;
+    for (offset, c) in query[open..].char_indices() {
+        match c {
+            '{' => depth += 1,
+            '}' => {
+                depth -= 1;
+                if depth == 0 {
+                    return &query[open..=open + offset];
+                }
+            }
+            _ => (),
+        }
+    }
+
+    unreachable!("PullRequestQuery's braces balance")
+}
+
+/// "PR #1" or "PRs #1, #2", for an error about reading them.
+fn describe_pull_requests(numbers: &[u64]) -> String {
+    let list = numbers
+        .iter()
+        .map(|number| format!("#{number}"))
+        .collect::<Vec<_>>()
+        .join(", ");
+
+    if numbers.len() == 1 {
+        format!("PR {list}")
+    } else {
+        format!("PRs {list}")
+    }
+}
+
 type GitObjectID = String;
 // Named for GitHub's `URI` scalar, which is how `graphql_client` looks it up.
 #[allow(clippy::upper_case_acronyms)]
@@ -429,97 +508,200 @@ impl GitHub {
     }
 
     pub async fn get_pull_request(self, number: u64) -> Result<PullRequest> {
-        let GitHub {
-            config,
-            repo_path,
-            graphql_client,
-        } = self;
-        let repo_path = repo_path.to_str().unwrap();
+        let mut pull_requests = self.get_pull_requests(&[number]).await?;
 
-        let variables = pull_request_query::Variables {
-            name: config.repo.clone(),
-            owner: config.owner.clone(),
-            number: number as i64,
+        Ok(pull_requests
+            .pop()
+            .expect("one pull request asked for, one answered"))
+    }
+
+    /// Pull requests `numbers`, in the order asked for, read in one GraphQL
+    /// request and with their branches brought up to date in one fetch.
+    ///
+    /// The cost of a run is dominated by round trips rather than by what each
+    /// one carries, so a run of any length reads what it needs at once rather
+    /// than one pull request at a time. Anything not found fails the whole read,
+    /// naming the pull request, exactly as reading it alone would have.
+    pub async fn get_pull_requests(&self, numbers: &[u64]) -> Result<Vec<PullRequest>> {
+        if numbers.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let nodes = self.query_pull_requests(numbers).await?;
+
+        let branches = nodes
+            .iter()
+            .map(|pr| {
+                Ok((
+                    self.config.new_github_branch_from_ref(&pr.base_ref_name)?,
+                    self.config.new_github_branch_from_ref(&pr.head_ref_name)?,
+                ))
+            })
+            .collect::<Result<Vec<_>>>()?;
+
+        self.fetch_pull_request_branches(&branches).await;
+
+        // Read back out of the refs the fetch wrote. A ref that cannot be read —
+        // a branch deleted from the remote and never fetched — is reported as
+        // the zero oid, which is what a closed pull request's repair looks for.
+        let repo = git2::Repository::open(&self.repo_path)?;
+        let read = |branch: &GitHubBranch| {
+            repo.revparse_single(branch.local())
+                .map(|object| object.id())
+                .unwrap_or(git2::Oid::ZERO_SHA1)
         };
-        let request_body = PullRequestQuery::build_query(variables);
-        let res = graphql_client
-            .post("https://api.github.com/graphql")
-            .json(&request_body)
-            .send()
-            .await?;
-        let response_body: Response<pull_request_query::ResponseData> = res.json().await?;
 
-        if let Some(errors) = response_body.errors {
-            let error = Err(Error::new(format!("fetching PR #{number} failed")));
+        Ok(nodes
+            .into_iter()
+            .zip(numbers)
+            .zip(branches)
+            .map(|((pr, &number), (base, head))| {
+                let base_oid = read(&base);
+                let head_oid = read(&head);
+
+                self.pull_request_from_node(number, pr, base, head, base_oid, head_oid)
+            })
+            .collect())
+    }
+
+    /// The GraphQL half of [`Self::get_pull_requests`]: one request, each pull
+    /// request under an alias of its own, every one asked the same fields
+    /// [`PullRequestQuery`] asks for one.
+    async fn query_pull_requests(
+        &self,
+        numbers: &[u64],
+    ) -> Result<Vec<pull_request_query::PullRequestQueryRepositoryPullRequest>> {
+        #[derive(Deserialize)]
+        struct Data {
+            repository: Option<
+                HashMap<String, Option<pull_request_query::PullRequestQueryRepositoryPullRequest>>,
+            >,
+        }
+
+        let response: Response<Data> = self
+            .post_graphql(
+                &pull_requests_query_text(numbers),
+                "PullRequestsQuery",
+                serde_json::json!({
+                    "owner": self.config.owner,
+                    "name": self.config.repo,
+                }),
+            )
+            .await?;
+
+        if let Some(errors) = response.errors {
+            let error = Err(Error::new(format!(
+                "fetching {} failed",
+                describe_pull_requests(numbers)
+            )));
             return errors
                 .into_iter()
                 .fold(error, |err, e| err.context(e.to_string()));
         }
 
-        let pr = response_body
+        let mut by_alias = response
             .data
             .ok_or_else(|| Error::new("failed to fetch PR"))?
             .repository
-            .ok_or_else(|| Error::new("failed to find repository"))?
-            .pull_request
-            .ok_or_else(|| Error::new("failed to find PR"))?;
+            .ok_or_else(|| Error::new("failed to find repository"))?;
 
-        let base = config.new_github_branch_from_ref(&pr.base_ref_name)?;
-        let head = config.new_github_branch_from_ref(&pr.head_ref_name)?;
+        numbers
+            .iter()
+            .enumerate()
+            .map(|(index, number)| {
+                by_alias
+                    .remove(&pull_request_alias(index))
+                    .flatten()
+                    .ok_or_else(|| Error::new(format!("failed to find PR #{number}")))
+            })
+            .collect()
+    }
 
-        // Fetch refs from remote using git (since we're in a colocated repo).
-        //
-        // Forced, because the head and base commits below are read back out of
-        // the local refs these write: a fetch that declined to move one because
-        // the remote branch no longer descends from it would leave this
-        // reporting a commit the branch has moved off. That happens whenever
-        // something rewrote the branch — jj-spr itself under
-        // `spr.baseStrategy = linear-rebase`, or GitHub when a stack is merged
-        // from its interface — and everything downstream would then be deciding
-        // what to push from history GitHub has already dropped.
-        let _fetch_result = tokio::process::Command::new("git")
-            .args([
-                "--git-dir",
-                repo_path,
-                "fetch",
-                "--no-write-fetch-head",
-                &config.remote_name,
-                &format!("+{}:{}", head.on_github(), head.local()),
-                &format!("+{}:{}", base.on_github(), base.local()),
-            ])
-            .output()
-            .await;
+    /// Send a GraphQL document put together at run time, which
+    /// `graphql_client::QueryBody` cannot carry: it wants one known at compile
+    /// time.
+    async fn post_graphql<Data: serde::de::DeserializeOwned>(
+        &self,
+        query: &str,
+        operation_name: &str,
+        variables: serde_json::Value,
+    ) -> Result<Response<Data>> {
+        Ok(self
+            .graphql_client
+            .post("https://api.github.com/graphql")
+            .json(&serde_json::json!({
+                "query": query,
+                "operationName": operation_name,
+                "variables": variables,
+            }))
+            .send()
+            .await?
+            .json()
+            .await?)
+    }
 
-        // Convert branch refs to OIDs
-        let base_oid = if let Ok(output) = tokio::process::Command::new("git")
-            .args(["--git-dir", repo_path, "rev-parse", base.local()])
-            .output()
-            .await
-        {
-            if output.status.success() {
-                let oid_str = String::from_utf8_lossy(&output.stdout).trim().to_string();
-                git2::Oid::from_str(&oid_str).unwrap_or(git2::Oid::ZERO_SHA1)
-            } else {
-                git2::Oid::ZERO_SHA1
-            }
-        } else {
-            git2::Oid::ZERO_SHA1
+    /// Bring the local copies of `branches` up to date with the remote, each
+    /// pair being a pull request's base and head.
+    ///
+    /// Forced, because the head and base commits are read back out of the
+    /// local refs these write: a fetch that declined to move one because the
+    /// remote branch no longer descends from it would leave this reporting a
+    /// commit the branch has moved off. That happens whenever something rewrote
+    /// the branch — jj-spr itself under `spr.baseStrategy = linear-rebase`, or
+    /// GitHub when a stack is merged from its interface — and everything
+    /// downstream would then be deciding what to push from history GitHub has
+    /// already dropped.
+    ///
+    /// One fetch for all of them. A fetch is all-or-nothing, though, and a pull
+    /// request whose base branch was deleted names a ref the remote no longer
+    /// has; where the one fetch fails, each pull request's pair is fetched on
+    /// its own, so that one missing branch leaves only its own pull request
+    /// unread — which is what a closed pull request's repair goes on.
+    async fn fetch_pull_request_branches(&self, branches: &[(GitHubBranch, GitHubBranch)]) {
+        let refspecs = |pairs: &[(GitHubBranch, GitHubBranch)]| {
+            let mut seen = HashSet::new();
+            pairs
+                .iter()
+                .flat_map(|(base, head)| [head, base])
+                .filter(|branch| seen.insert(branch.local().to_string()))
+                .map(|branch| format!("+{}:{}", branch.on_github(), branch.local()))
+                .collect::<Vec<_>>()
         };
 
-        let head_oid = if let Ok(output) = tokio::process::Command::new("git")
-            .args(["--git-dir", repo_path, "rev-parse", head.local()])
+        if self.fetch(&refspecs(branches)).await || branches.len() == 1 {
+            return;
+        }
+
+        futures::future::join_all(
+            branches
+                .iter()
+                .map(|pair| async move { self.fetch(&refspecs(std::slice::from_ref(pair))).await }),
+        )
+        .await;
+    }
+
+    /// Fetch `refspecs` from the remote, answering whether git succeeded.
+    async fn fetch(&self, refspecs: &[String]) -> bool {
+        tokio::process::Command::new("git")
+            .arg("--git-dir")
+            .arg(&self.repo_path)
+            .args(["fetch", "--no-write-fetch-head", &self.config.remote_name])
+            .args(refspecs)
             .output()
             .await
-        {
-            if output.status.success() {
-                let oid_str = String::from_utf8_lossy(&output.stdout).trim().to_string();
-                git2::Oid::from_str(&oid_str).unwrap_or(git2::Oid::ZERO_SHA1)
-            } else {
-                git2::Oid::ZERO_SHA1
-            }
-        } else {
-            git2::Oid::ZERO_SHA1
-        };
+            .is_ok_and(|output| output.status.success())
+    }
+
+    fn pull_request_from_node(
+        &self,
+        number: u64,
+        pr: pull_request_query::PullRequestQueryRepositoryPullRequest,
+        base: GitHubBranch,
+        head: GitHubBranch,
+        base_oid: git2::Oid,
+        head_oid: git2::Oid,
+    ) -> PullRequest {
+        let config = &self.config;
 
         let mut sections = parse_message(&pr.body, MessageSection::Summary);
 
@@ -619,7 +801,7 @@ impl GitHub {
             );
         }
 
-        Ok::<_, Error>(PullRequest {
+        PullRequest {
             number: pr.number as u64,
             node_id: pr.id,
             state: match pr.state {
@@ -638,7 +820,7 @@ impl GitHub {
             merge_commit: pr
                 .merge_commit
                 .and_then(|sha| git2::Oid::from_str(&sha.oid).ok()),
-        })
+        }
     }
 
     pub async fn create_pull_request(
@@ -1375,6 +1557,28 @@ mod tests {
     // Note this useful idiom: importing names from outer (for mod tests) scope.
     use super::*;
     use crate::message::{build_commit_message, build_stack_section};
+
+    #[test]
+    fn the_batched_query_asks_each_pull_request_what_the_single_one_does() {
+        let selection = pull_request_selection();
+        let query = pull_requests_query_text(&[7, 42]);
+
+        assert!(selection.starts_with('{') && selection.ends_with('}'));
+        assert!(selection.contains("headRefName") && selection.contains("reviewRequests"));
+        assert!(
+            query.contains(&format!("pr0: pullRequest(number: 7) {selection}")),
+            "{query}"
+        );
+        assert!(
+            query.contains(&format!("pr1: pullRequest(number: 42) {selection}")),
+            "{query}"
+        );
+        assert_eq!(
+            query.matches('{').count(),
+            query.matches('}').count(),
+            "{query}"
+        );
+    }
 
     fn stack_text() -> String {
         build_stack_section(&[121, 122], 122).unwrap()
