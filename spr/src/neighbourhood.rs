@@ -134,8 +134,6 @@ mod tests {
             message: MessageSectionsMap::from([(MessageSection::Title, format!("change {id}"))]),
             pull_request_number,
             message_changed: false,
-            dry_run_action: None,
-            dry_run_stack_change: None,
         }
     }
 

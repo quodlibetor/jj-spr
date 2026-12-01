@@ -30,23 +30,6 @@ use git2::Oid;
 /// mistaken for the local change they were made from.
 const LOCAL_CHANGES_REVSET: &str = "mutable()";
 
-#[derive(Debug, Clone)]
-pub enum DryRunAction {
-    Create {
-        base: String,
-        head: String,
-        is_stacked: bool,
-        draft: bool,
-        reviewers: Vec<String>,
-    },
-    Update {
-        pr_number: u64,
-        base: String,
-        head: String,
-        is_stacked: bool,
-    },
-}
-
 /// What a run would do to a pull request's generated stack section.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StackChange {
@@ -76,14 +59,6 @@ pub struct PreparedCommit {
     pub message: MessageSectionsMap,
     pub pull_request_number: Option<u64>,
     pub message_changed: bool,
-    pub dry_run_action: Option<DryRunAction>,
-    /// Set during a dry run when this change's pull request would have its
-    /// stack section rewritten. Recorded alongside `dry_run_action` rather
-    /// than inside it because the two are independent: a change can need a
-    /// push, or a new section, or both, or a section and no push at all —
-    /// which is the case `dry_run_action` alone used to report as nothing to
-    /// do.
-    pub dry_run_stack_change: Option<StackChange>,
 }
 
 pub struct Jujutsu {
@@ -414,8 +389,6 @@ impl Jujutsu {
             message,
             pull_request_number,
             message_changed: false,
-            dry_run_action: None,
-            dry_run_stack_change: None,
         })
     }
 
@@ -436,6 +409,39 @@ impl Jujutsu {
                 commit_id_str, e
             ))
         })
+    }
+
+    /// The shortest unambiguous change id of each of `commit_oids`, asked of
+    /// jj once for all of them.
+    pub fn get_short_change_ids(
+        &self,
+        commit_oids: &[Oid],
+    ) -> Result<std::collections::HashMap<Oid, String>> {
+        if commit_oids.is_empty() {
+            return Ok(Default::default());
+        }
+
+        let revset = commit_oids
+            .iter()
+            .map(Oid::to_string)
+            .collect::<Vec<_>>()
+            .join(" | ");
+        let output = self.run_captured_with_args([
+            "log",
+            "--no-graph",
+            "-r",
+            &revset,
+            "--template",
+            r#"commit_id ++ " " ++ change_id.shortest(8) ++ "\n""#,
+        ])?;
+
+        Ok(output
+            .lines()
+            .filter_map(|line| {
+                let (commit, change) = line.split_once(' ')?;
+                Some((Oid::from_str(commit).ok()?, change.to_string()))
+            })
+            .collect())
     }
 
     pub fn get_change_id_for_commit(&self, commit_oid: Oid) -> Result<String> {
