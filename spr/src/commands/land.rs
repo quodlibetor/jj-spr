@@ -219,7 +219,7 @@ async fn changes_to_land(
             )));
         };
 
-        let pull_request = gh.clone().get_pull_request(number).await?;
+        let pull_request = gh.get_pull_request(number).await?;
 
         // A merged Pull Request is the only kind of closed one that has
         // landed; `merge_commit` is what tells the two apart, since the state
@@ -378,7 +378,7 @@ async fn find_stacked_pull_requests(
         .iter()
         .filter_map(|child| child.pull_request_number)
     {
-        let pull_request = gh.clone().get_pull_request(number).await?;
+        let pull_request = gh.get_pull_request(number).await?;
 
         // A Pull Request that already targets the master branch needs no
         // retargeting, and a closed one is left alone.
@@ -977,7 +977,7 @@ async fn land_through_the_stack_merge(
     // away afterwards.
     let mut pull_requests = Vec::with_capacity(landing.len());
     for &number in &landing {
-        let pull_request = gh.clone().get_pull_request(number).await?;
+        let pull_request = gh.get_pull_request(number).await?;
 
         if pull_request.state != PullRequestState::Open {
             return Err(Error::new(format!(
@@ -1325,7 +1325,7 @@ async fn land_pull_request(
     };
 
     // Load Pull Request information
-    let pull_request = gh.clone().get_pull_request(pull_request_number).await?;
+    let pull_request = gh.get_pull_request(pull_request_number).await?;
 
     if pull_request.state != PullRequestState::Open {
         return Err(Error::new(formatdoc!(
