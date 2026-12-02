@@ -93,48 +93,10 @@ pub enum Collapse {
 }
 
 impl Rebuilt {
-    /// What to tell the user about the rebuild, or `None` where there is
-    /// nothing worth saying — a branch whose commits stayed put is the ordinary
-    /// case, and a branch that had none is a pull request being opened.
-    pub fn describe(&self, branch_name: &str) -> Option<(&'static str, String)> {
-        match self.outcome {
-            Outcome::Kept => None,
-            // Nothing was on the branch to replay, so nothing happened to it:
-            // this is a pull request being opened. Told apart from a replay that
-            // came out empty by `rewritten`, which is the same question — was
-            // there anything there — asked for the push.
-            Outcome::Replayed(0) if !self.rewritten => None,
-            Outcome::Replayed(0) => Some((
-                "♻️",
-                format!(
-                    "Replaying the commits {branch_name} carried onto the new base left nothing \
-                     of them: the base already has what they did. Force-pushing the branch back \
-                     to it"
-                ),
-            )),
-            Outcome::Replayed(commits) => Some((
-                "♻️",
-                format!(
-                    "Replayed {commits} commit{} onto the new base, force-pushing {branch_name}",
-                    if commits == 1 { "" } else { "s" }
-                ),
-            )),
-            Outcome::Collapsed(Collapse::Shape) => Some((
-                "♻️",
-                format!(
-                    "Rebuilt {branch_name} as a single commit: what it carried was not a chain \
-                     of commits on its base, which is what a pull request pushed under another \
-                     spr.baseStrategy looks like"
-                ),
-            )),
-            Outcome::Collapsed(Collapse::Conflict) => Some((
-                "⚠️",
-                format!(
-                    "Rebuilt {branch_name} as a single commit: replaying the commits it carried \
-                     onto the new base conflicted, so the review history could not be kept"
-                ),
-            )),
-        }
+    /// Whether the branch was started again as one commit, losing the review
+    /// rounds it carried: the one outcome a run's report marks.
+    pub fn collapsed(&self) -> bool {
+        matches!(self.outcome, Outcome::Collapsed(_))
     }
 }
 
@@ -544,10 +506,6 @@ mod tests {
             rebuilt.rewritten,
             "the commit that was there is gone, which no ordinary push can do"
         );
-        assert!(
-            rebuilt.describe("spr/a-branch").is_some(),
-            "a branch whose commits all went away is worth telling the user about"
-        );
     }
 
     /// Replaying the same commits onto the same base twice has to come out the
@@ -594,10 +552,7 @@ mod tests {
         assert_eq!(rebuilt.outcome, Outcome::Collapsed(Collapse::Shape));
         assert_eq!(rebuilt.tip, base, "the branch starts again from its base");
         assert!(rebuilt.rewritten);
-        assert!(
-            rebuilt.describe("spr/a-branch").is_some(),
-            "a collapse is worth telling the user about"
-        );
+        assert!(rebuilt.collapsed());
     }
 
     /// An intermediate round of the change can conflict with the new base even
@@ -640,7 +595,6 @@ mod tests {
             !rebuilt.rewritten,
             "there is no branch on the remote to force past"
         );
-        assert!(rebuilt.describe("spr/a-branch").is_none());
     }
 
     /// Not a test of this module so much as of the assumption the walk rests

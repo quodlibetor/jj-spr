@@ -411,9 +411,9 @@ impl Jujutsu {
         })
     }
 
-    /// The shortest unambiguous change id of each of `commit_oids`, asked of
-    /// jj once for all of them.
-    pub fn get_short_change_ids(
+    /// The change id of each of `commit_oids`, asked of jj once for all of
+    /// them.
+    pub fn get_change_ids(
         &self,
         commit_oids: &[Oid],
     ) -> Result<std::collections::HashMap<Oid, String>> {
@@ -432,7 +432,7 @@ impl Jujutsu {
             "-r",
             &revset,
             "--template",
-            r#"commit_id ++ " " ++ change_id.shortest(8) ++ "\n""#,
+            r#"commit_id ++ " " ++ change_id ++ "\n""#,
         ])?;
 
         Ok(output
@@ -440,6 +440,39 @@ impl Jujutsu {
             .filter_map(|line| {
                 let (commit, change) = line.split_once(' ')?;
                 Some((Oid::from_str(commit).ok()?, change.to_string()))
+            })
+            .collect())
+    }
+
+    /// The shortest unambiguous change id and commit id each of `change_ids`
+    /// has now, keyed by the change id given, asked of jj once for all of them.
+    pub fn get_short_ids(
+        &self,
+        change_ids: &[String],
+    ) -> Result<std::collections::HashMap<String, (String, String)>> {
+        if change_ids.is_empty() {
+            return Ok(Default::default());
+        }
+
+        let output = self.run_captured_with_args([
+            "log",
+            "--no-graph",
+            "-r",
+            &change_ids.join(" | "),
+            "--template",
+            r#"change_id ++ " " ++ change_id.shortest(8) ++ " " ++ commit_id.shortest(8) ++ "\n""#,
+        ])?;
+
+        Ok(output
+            .lines()
+            .filter_map(|line| {
+                let mut fields = line.split(' ');
+                let (change, short_change, short_commit) =
+                    (fields.next()?, fields.next()?, fields.next()?);
+                Some((
+                    change.to_string(),
+                    (short_change.to_string(), short_commit.to_string()),
+                ))
             })
             .collect())
     }

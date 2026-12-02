@@ -274,8 +274,44 @@ impl Reconciliation {
     /// what would happen and not otherwise. A repository that turns out not to
     /// have stacked pull requests is a setting that is not doing what it says,
     /// and that is worth a word every time.
+    /// The stack this chain ends up in, where it ends up in one.
+    pub fn stack_label(&self) -> Option<StackLabel> {
+        match *self {
+            Self::UpToDate { stack_number } | Self::Append { stack_number, .. } => {
+                Some(StackLabel::Existing(stack_number))
+            }
+            Self::Create { stack_number } | Self::Recreate { stack_number, .. } => {
+                Some(StackLabel::New(stack_number))
+            }
+            Self::NotAStack
+            | Self::Unsupported
+            | Self::Dissolving { .. }
+            | Self::Orphaned { .. } => None,
+        }
+    }
+
     pub fn is_notable(&self) -> bool {
         !matches!(self, Self::NotAStack | Self::UpToDate { .. })
+    }
+}
+
+/// Which stack a chain of pull requests is in after a run.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StackLabel {
+    /// A stack that held the chain, or its bottom, before the run.
+    Existing(u64),
+    /// A stack the run made, with its number once it has one: a dry run makes
+    /// none, so has no number to give.
+    New(Option<u64>),
+}
+
+impl std::fmt::Display for StackLabel {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Existing(number) => write!(f, "GitHub stack #{number}"),
+            Self::New(Some(number)) => write!(f, "GitHub stack #{number} (new)"),
+            Self::New(None) => write!(f, "a new GitHub stack"),
+        }
     }
 }
 
@@ -609,6 +645,11 @@ pub struct StackSession {
     /// run fills this: a real run has already said so as it happened.
     coming_apart: Vec<u64>,
 
+    /// The pull requests of each chain [`Self::register`] took, bottom up,
+    /// with the stack that holds (or, on a dry run, would hold) them, where
+    /// one does — for a report grouped by stack.
+    stacked_chains: Vec<(Vec<u64>, StackLabel)>,
+
     /// The open stack each pull request was found in, by [`Self::look_up`],
     /// which asks about a whole run's pull requests at once so that the lookups
     /// cost one round trip rather than one per pull request. `None` is a pull
@@ -670,6 +711,10 @@ impl StackSession {
         let mut outcomes = Vec::with_capacity(chains.len());
         for chain in &chains {
             let outcome = self.register_chain(gh, chain, &retargeted, apply).await?;
+            if let Some(label) = outcome.stack_label() {
+                self.stacked_chains
+                    .push((chain.pull_requests.clone(), label));
+            }
 
             // Nothing more is going to work, and saying so once per chain would
             // be saying the same thing about the repository several times.
@@ -742,6 +787,12 @@ impl StackSession {
     /// run pushed and registered, and `land` and `close` push and register
     /// nothing, so each words its own sentence around [`Self::orphaned`] —
     /// [`left_unstacked_by_a_land`] and [`left_unstacked_by_a_close`].
+    /// The chains [`Self::register`] left in a stack, with the stack each is
+    /// in.
+    pub fn stacked_chains(&self) -> &[(Vec<u64>, StackLabel)] {
+        &self.stacked_chains
+    }
+
     pub fn orphaned_pull_requests(&self) -> Option<Reconciliation> {
         let lost = self.orphaned();
 

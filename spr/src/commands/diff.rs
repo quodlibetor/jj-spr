@@ -384,15 +384,7 @@ pub async fn diff(
         }
     }
 
-    // What planning had to say about each change comes first in the report,
-    // ahead of what pushing and GitHub add to it.
     let mut report = Report::default();
-    for (icon, text) in plans
-        .iter_mut()
-        .flat_map(|plan| std::mem::take(&mut plan.notes))
-    {
-        report.note(icon, text);
-    }
 
     // A run that could not plan every change pushes nothing, so that a failure
     // part-way up a stack leaves GitHub as it found it — and has nothing to
@@ -426,7 +418,7 @@ pub async fn diff(
 
     let change_ids: Vec<Option<String>> = {
         let oids: Vec<Oid> = plans.iter().map(|plan| plan.pushed.local_oid).collect();
-        let found = jj.get_short_change_ids(&oids).unwrap_or_default();
+        let found = jj.get_change_ids(&oids).unwrap_or_default();
         oids.iter().map(|oid| found.get(oid).cloned()).collect()
     };
 
@@ -472,16 +464,21 @@ pub async fn diff(
         registrations.push(orphaned);
     }
 
-    // What the registration would do cannot be worked out without asking
-    // GitHub — the run's own pull requests say nothing about what stack
-    // already holds them — so `register` above made that call even for a dry
-    // run, and a dry run reports every chain, including the ones that turn out
-    // not to be stacks.
-    for outcome in registrations
-        .iter()
-        .filter(|outcome| opts.dry_run || outcome.is_notable())
-    {
-        report.note("🧱", format!("GitHub stack: {}", outcome.describe()));
+    // Which stack each chain is in heads its rows in the report. What else
+    // the registration has to say is reported only where it is a loss or a
+    // dry run's warning of one: pull requests left out of every stack, and
+    // stacks a real run would take apart.
+    if let Some(session) = stacks.as_ref() {
+        for (pull_requests, label) in session.stacked_chains() {
+            report.stack(pull_requests.clone(), label.to_string());
+        }
+    }
+    for outcome in &registrations {
+        match outcome {
+            Reconciliation::Orphaned { .. } => report.note("⚠️", outcome.describe()),
+            Reconciliation::Dissolving { .. } => report.note("ℹ️", outcome.describe()),
+            _ => (),
+        }
     }
 
     // Now that every commit this run touched has a PR, the stack's shape is
@@ -501,22 +498,32 @@ pub async fn diff(
         .unwrap_or_default();
     }
 
-    // Change ids rather than the commit ids the run started from: rewriting
-    // the messages above has replaced those commits, and a change id is what
-    // `jj` takes anyway. Asked for before the rewrite, while the commits exist;
-    // a lookup that fails leaves the commit id.
+    // Rewriting the messages above has replaced the commits the run started
+    // from, so each change is looked up by its change id — asked for before the
+    // rewrite, while the commits existed — for the commit it is at now. A
+    // lookup that fails leaves the commit id the run started from.
     report.rows = plans.iter().map(|plan| plan.row.clone()).collect();
+    let known: Vec<String> = change_ids.iter().flatten().cloned().collect();
+    let short_ids = jj.get_short_ids(&known).unwrap_or_default();
     for (row, change_id) in report.rows.iter_mut().zip(&change_ids) {
-        if let Some(change_id) = change_id {
-            row.change = change_id.clone();
+        if let Some((change, commit)) = change_id.as_ref().and_then(|id| short_ids.get(id)) {
+            row.change = change.clone();
+            row.commit = commit.clone();
         }
+        row.url = row
+            .pull_request
+            .map(|number| config.pull_request_url(number));
     }
+    // The run planned from the base up; the report reads the way `jj log`
+    // and GitHub draw a stack, with the base at the bottom.
+    report.rows.reverse();
     for number in sections_written {
-        match report.row_for(number) {
-            Some(row) if row.outcome == Outcome::UpToDate => row.outcome = Outcome::SectionUpdated,
-            Some(_) => (),
-            // A pull request further along the local stack than this run went.
-            None => report.note("📝", format!("#{number}'s stack section updated")),
+        // A pull request further along the local stack than this run went has
+        // no row, and its section is not worth a line of its own.
+        if let Some(row) = report.row_for(number)
+            && row.outcome == Outcome::UpToDate
+        {
+            row.outcome = Outcome::SectionUpdated;
         }
     }
 
@@ -682,8 +689,6 @@ struct Planned {
     /// The change's line in the report, saying what the run means to do with
     /// it; [`apply`] corrects it where GitHub refused.
     row: Row,
-    /// Anything else worth reporting about the change.
-    notes: Vec<(&'static str, String)>,
 }
 
 /// A change's share of the run's one `git push --atomic`.
@@ -844,8 +849,7 @@ async fn apply(
                     .into_iter()
                     .map(|(position, number, updates)| {
                         futures::future::Either::Right(async move {
-                            let outcome = gh.update_pull_request(number, updates).await;
-                            (position, outcome.map(|()| Vec::new()))
+                            (position, gh.update_pull_request(number, updates).await)
                         })
                     }),
             ),
@@ -870,13 +874,8 @@ async fn apply(
     drop(new);
 
     for (position, outcome) in updated {
-        match add_error(&mut result, outcome) {
-            Some(notes) => {
-                for (icon, text) in notes {
-                    report.note(icon, text);
-                }
-            }
-            None => plans[position].row.outcome = Outcome::Failed,
+        if add_error(&mut result, outcome).is_none() {
+            plans[position].row.outcome = Outcome::Failed;
         }
     }
 
@@ -963,7 +962,6 @@ async fn apply(
             let pull_request_url = config.pull_request_url(number);
 
             plans[position].row.pull_request = Some(number);
-            report.link(pull_request_url.clone());
 
             let commit = &mut prepared_commits[position];
             commit
@@ -1023,8 +1021,7 @@ async fn apply_update(
     gh: &impl crate::github::GitHubApi,
     config: &crate::config::Config,
     update: Update,
-) -> Result<Vec<(&'static str, String)>> {
-    let mut notes = Vec::new();
+) -> Result<()> {
     let Update {
         pull_request,
         retargeted: _,
@@ -1058,19 +1055,8 @@ async fn apply_update(
         });
 
         if let Some(obsolete_base) = obsolete_base {
-            let deleted = gh
-                .retarget_pull_request(pull_request.number, &base_branch, obsolete_base)
+            gh.retarget_pull_request(pull_request.number, &base_branch, obsolete_base)
                 .await?;
-
-            notes.push((
-                "🎯",
-                format!(
-                    "#{} retargeted to {}{}",
-                    pull_request.number,
-                    base_branch.branch_name(),
-                    deleted_note(deleted, obsolete_base)
-                ),
-            ));
         } else if pull_request.base.branch_name() != base_branch.branch_name() {
             // If the Pull Request's base is not set to the base branch
             // yet, change that now.
@@ -1085,19 +1071,8 @@ async fn apply_update(
         // while the pull request still points at it closes the pull
         // request.
         if let Some(ref old_base) = old_base {
-            let deleted = gh
-                .retarget_to_master_branch(pull_request.number, old_base)
+            gh.retarget_to_master_branch(pull_request.number, old_base)
                 .await?;
-
-            notes.push((
-                "🎯",
-                format!(
-                    "#{} retargeted to {}{}",
-                    pull_request.number,
-                    config.master_ref.branch_name(),
-                    deleted_note(deleted, old_base)
-                ),
-            ));
         }
     }
 
@@ -1124,24 +1099,11 @@ async fn apply_update(
             // the pull request lives now, so there is nothing left of
             // the repair to say.
         } else {
-            let name = scaffold.branch().branch_name().to_string();
-
-            if scaffold.take_away(gh).await? {
-                notes.push(("🗑️", format!("Deleted {name}")));
-            }
+            scaffold.take_away(gh).await?;
         }
     }
 
-    Ok(notes)
-}
-
-/// ", deleting <branch>" where a retarget took its old base branch away.
-fn deleted_note(deleted: bool, old_base: &GitHubBranch) -> String {
-    if deleted {
-        format!(", deleting {}", old_base.branch_name())
-    } else {
-        String::new()
-    }
+    Ok(())
 }
 
 /// The changes stacked on top of the run that it should push as well.
@@ -1487,7 +1449,6 @@ async fn plan_change(
     known_reviewers: &HashMap<String, KnownReviewer>,
     claimed_branches: &mut HashSet<String>,
 ) -> Result<Planned> {
-    let mut notes: Vec<(&'static str, String)> = Vec::new();
     let short_id = local_commit.short_id.clone();
 
     // Parsed commit message of the local commit
@@ -1834,14 +1795,6 @@ async fn plan_change(
             // a dry run consults this, because only a dry run has to say up
             // front what the later pass will do.
             let stack_change = stack_changes.get(&pull_request.number).copied();
-            if opts.dry_run
-                && let Some(change) = stack_change
-            {
-                notes.push((
-                    "📝",
-                    format!("#{} {}", pull_request.number, change.describe()),
-                ));
-            }
 
             let mut work = Work::Nothing;
             let mut wants_message_update = false;
@@ -1886,20 +1839,17 @@ async fn plan_change(
                     retargeted: false,
                 },
                 row: Row {
-                    change: short_id,
+                    change: short_id.clone(),
+                    commit: short_id,
                     title: title_of(message),
                     pull_request: Some(pull_request.number),
-                    outcome: match (&work, opts.dry_run) {
-                        (Work::UpdateMessage { .. }, _) => Outcome::MessageUpdated,
-                        (_, true) if opts.update_message && wants_message_update => {
-                            Outcome::WouldUpdateMessage
-                        }
-                        (_, true) if stack_change.is_some() => Outcome::WouldUpdateSection,
+                    url: None,
+                    outcome: match opts.dry_run {
+                        true if stack_change.is_some() => Outcome::WouldUpdateSection,
                         _ => Outcome::UpToDate,
                     },
-                    base: pull_request.base.branch_name().to_string(),
+                    message_updated: wants_message_update,
                 },
-                notes,
                 push: Push::default(),
                 work,
             });
@@ -2109,10 +2059,6 @@ async fn plan_change(
             pr_base_parent.unwrap_or(pr_base_oid),
         )?;
 
-        if let Some(note) = rebuilt.describe(pull_request_branch.branch_name()) {
-            notes.push(note);
-        }
-
         Some(rebuilt)
     } else {
         None
@@ -2186,60 +2132,24 @@ async fn plan_change(
         }
     };
 
-    // A change can need both a push and a rewritten stack section.
-    if opts.dry_run
-        && let Some(pr) = &pull_request
-        && let Some(change) = stack_changes.get(&pr.number)
-    {
-        notes.push(("📝", format!("#{} {}", pr.number, change.describe())));
-    }
-
-    let row = Row {
+    let mut row = Row {
         change: short_id.clone(),
+        commit: short_id.clone(),
         title: title.to_string(),
         pull_request: pull_request.as_ref().map(|pr| pr.number),
+        url: None,
         outcome: match (pull_request.is_some(), opts.dry_run) {
             (true, true) => Outcome::WouldUpdate,
             (true, false) => Outcome::Updated {
                 rebased: needs_merging_master,
+                retargeted,
+                rebuilt: rebuilt.as_ref().is_some_and(replay::Rebuilt::collapsed),
             },
             (false, true) => Outcome::WouldCreate { draft: opts.draft },
             (false, false) => Outcome::Created { draft: opts.draft },
         },
-        base: base_branch
-            .as_ref()
-            .unwrap_or(&config.master_ref)
-            .branch_name()
-            .to_string(),
+        message_updated: false,
     };
-
-    if opts.dry_run && pull_request.is_none() {
-        notes.push((
-            "🌱",
-            format!(
-                "{short_id} would be opened from {}",
-                pull_request_branch.branch_name()
-            ),
-        ));
-        let reviewers: Vec<&String> = requested_reviewers
-            .reviewers
-            .iter()
-            .chain(&requested_reviewers.team_reviewers)
-            .collect();
-        if !reviewers.is_empty() {
-            notes.push((
-                "👀",
-                format!(
-                    "{short_id} would request reviews from {}",
-                    reviewers
-                        .iter()
-                        .map(|r| r.as_str())
-                        .collect::<Vec<_>>()
-                        .join(", ")
-                ),
-            ));
-        }
-    }
 
     // Nothing below this point is done here: the run's one push, and what it
     // asks of GitHub afterwards, wait until every change has been planned —
@@ -2307,6 +2217,7 @@ async fn plan_change(
             if opts.update_message {
                 updates.update_message(&pull_request, message);
             }
+            row.message_updated = updates.title.is_some() || updates.body.is_some();
 
             work = Work::Update(Box::new(Update {
                 pull_request,
@@ -2348,7 +2259,6 @@ async fn plan_change(
         push,
         work,
         row,
-        notes,
     })
 }
 
