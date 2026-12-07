@@ -305,12 +305,14 @@ pub enum StackLabel {
     New(Option<u64>),
 }
 
-impl std::fmt::Display for StackLabel {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl StackLabel {
+    /// The stack's page on GitHub, which `url` makes from its number, or what
+    /// is said of a stack that has no number yet.
+    pub fn heading(&self, url: impl Fn(u64) -> String) -> String {
         match self {
-            Self::Existing(number) => write!(f, "GitHub stack #{number}"),
-            Self::New(Some(number)) => write!(f, "GitHub stack #{number} (new)"),
-            Self::New(None) => write!(f, "a new GitHub stack"),
+            Self::Existing(number) => url(*number),
+            Self::New(Some(number)) => format!("{} (new)", url(*number)),
+            Self::New(None) => "a new GitHub stack".to_string(),
         }
     }
 }
@@ -1265,7 +1267,7 @@ pub async fn dissolve_any_stack_holding(
 
     if let BaseUnlock::Dissolved { stack_number } = session.unlock_base(gh, number).await? {
         output(
-            "🧱",
+            "☰",
             &format!("Dissolved GitHub stack #{stack_number}: {}", why.describe()),
         )?;
     }

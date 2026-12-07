@@ -414,6 +414,16 @@ impl Config {
         )
     }
 
+    /// The page GitHub draws a stack of pull requests on. It stops working
+    /// once the stack is dissolved.
+    pub fn stack_url(&self, number: u64) -> String {
+        format!(
+            "https://github.com/{owner}/{repo}/stack/{number}",
+            owner = self.owner,
+            repo = self.repo
+        )
+    }
+
     pub fn parse_pull_request_field(&self, text: &str) -> Option<u64> {
         if text.is_empty() {
             return None;
@@ -837,6 +847,14 @@ mod tests {
             error.messages().iter().any(|m| m.contains("merge-queue")),
             "expected the rejected value in {:?}",
             error.messages()
+        );
+    }
+
+    #[test]
+    fn test_stack_url() {
+        assert_eq!(
+            &config_factory().stack_url(30),
+            "https://github.com/acme/codez/stack/30"
         );
     }
 

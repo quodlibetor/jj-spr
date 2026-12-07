@@ -99,7 +99,7 @@ pub async fn close(
         .as_ref()
         .and_then(|session| left_unstacked_by_a_close(&session.orphaned()))
     {
-        add_error(&mut result, output("🧱", &sentence));
+        add_error(&mut result, output("☰", &sentence));
     }
 
     // This updates the commit message in the local Jujutsu repository (if it was

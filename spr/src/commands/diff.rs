@@ -470,7 +470,10 @@ pub async fn diff(
     // stacks a real run would take apart.
     if let Some(session) = stacks.as_ref() {
         for (pull_requests, label) in session.stacked_chains() {
-            report.stack(pull_requests.clone(), label.to_string());
+            report.stack(
+                pull_requests.clone(),
+                label.heading(|number| config.stack_url(number)),
+            );
         }
     }
     for outcome in &registrations {

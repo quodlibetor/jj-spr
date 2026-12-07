@@ -730,7 +730,7 @@ pub async fn land(
         .as_ref()
         .and_then(|session| left_unstacked_by_a_land(&session.orphaned()))
     {
-        Some(sentence) => output("🧱", &sentence),
+        Some(sentence) => output("☰", &sentence),
         None => Ok(()),
     };
 

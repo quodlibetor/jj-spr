@@ -92,7 +92,7 @@ impl Outcome {
 const MESSAGE_UPDATED: &str = "📝";
 
 /// Heads the rows of one GitHub stack.
-const STACK: &str = "🧱";
+const STACK: &str = "☰";
 
 /// The narrowest the table is laid out for: a terminal narrower than this, or
 /// output that is not a terminal, still gets a table this wide.
@@ -347,19 +347,19 @@ mod tests {
             ],
             ..Default::default()
         };
-        report.stack(vec![1, 2], "GitHub stack #30".to_string());
-        report.stack(vec![4], "GitHub stack #31 (new)".to_string());
+        report.stack(vec![1, 2], "https://github.com/o/r/stack/30".to_string());
+        report.stack(vec![4], "https://github.com/o/r/stack/31 (new)".to_string());
 
         let table = report.table(NARROWEST);
         let lines: Vec<&str> = table.lines().map(str::trim).collect();
 
         assert_eq!(lines.len(), 8, "{table}");
         assert!(lines[0].starts_with("PULL REQUEST"));
-        assert_eq!(lines[1], "🧱 GitHub stack #30");
+        assert_eq!(lines[1], "☰ https://github.com/o/r/stack/30");
         assert!(lines[2].contains("aaaaaaaa") && lines[3].contains("bbbbbbbb"));
-        assert_eq!(lines[4], "🧱 not in a GitHub stack");
+        assert_eq!(lines[4], "☰ not in a GitHub stack");
         assert!(lines[5].contains("cccccccc"));
-        assert_eq!(lines[6], "🧱 GitHub stack #31 (new)");
+        assert_eq!(lines[6], "☰ https://github.com/o/r/stack/31 (new)");
         assert!(lines[7].contains("dddddddd"));
     }
 
