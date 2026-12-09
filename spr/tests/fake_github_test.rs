@@ -3785,3 +3785,55 @@ async fn a_range_bounded_inside_a_stack_keeps_what_it_pushes_stacked() {
         "still holding all three: nothing was retargeted, so nothing had to come apart"
     );
 }
+
+/// A description jj-spr labelled before its labels took dashes is still read —
+/// the run finds the pull request it names rather than opening another — and is
+/// written back with the dashes, so that jj reads it as a trailer.
+#[tokio::test]
+async fn a_description_with_the_old_pull_request_label_is_rewritten_as_a_trailer() {
+    let local = Local::new();
+    let config = local.config(BaseStrategy::LinearRebase, StackDisplay::None);
+    let gh = local.github(&config);
+
+    local.stack(&["old label"]);
+    local.diff(&gh, &config).await.expect("the first push");
+
+    let trailers = |local: &Local| {
+        run(
+            "jj",
+            &[
+                "log",
+                "-r",
+                "@",
+                "--no-graph",
+                "-T",
+                r#"trailers.map(|t| t.key() ++ ": " ++ t.value()).join("\n")"#,
+            ],
+            &local.repo,
+        )
+    };
+    let url = config.pull_request_url(1);
+    assert_eq!(trailers(&local), format!("Pull-Request: {url}"));
+
+    run(
+        "jj",
+        &[
+            "describe",
+            "-m",
+            &format!("{}\n\nPull Request: {url}", describe("old label")),
+        ],
+        &local.repo,
+    );
+    assert_eq!(trailers(&local), "", "jj does not read the old label");
+
+    let calls_before = gh.calls().len();
+    local.diff(&gh, &config).await.expect("the second push");
+
+    assert_eq!(trailers(&local), format!("Pull-Request: {url}"));
+    assert_eq!(
+        gh.calls().len(),
+        calls_before,
+        "the pull request the old label names is the one the run kept: {:?}",
+        &gh.calls()[calls_before..]
+    );
+}

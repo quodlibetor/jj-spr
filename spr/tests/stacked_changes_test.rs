@@ -111,7 +111,7 @@ fn test_stacked_changes_parent_immutability_bug() {
             "-r",
             &child_change_id,
             "-m",
-            "Child commit stacked on parent\n\nPull Request: https://github.com/test/repo/pull/123",
+            "Child commit stacked on parent\n\nPull-Request: https://github.com/test/repo/pull/123",
         ])
         .current_dir(repo_path)
         .output()
@@ -264,7 +264,7 @@ fn test_stacked_changes_correct_behavior() {
             "-r",
             &child_change_id,
             "-m",
-            "Child commit stacked on parent\n\nPull Request: https://github.com/test/repo/pull/123",
+            "Child commit stacked on parent\n\nPull-Request: https://github.com/test/repo/pull/123",
         ])
         .current_dir(repo_path)
         .output()

@@ -114,7 +114,7 @@ push-branch-prefix = "jj-spr/"
 # Useful revsets for jj-spr workflow
 'mine' = 'author(exact:"your.email@example.com")'
 'ready' = 'mine & description(regex:"^(?!wip:)")'
-'has-pr' = 'mine & description(regex:"Pull Request:")'
+'has-pr' = 'mine & description(regex:"(?m)^Pull[- ]Request:")'
 
 [templates]
 # Custom log format showing PR numbers
@@ -125,12 +125,11 @@ label(if(current_working_copy, "bold"),
       label("change_id", change_id.shortest(8)),
       label("description", if(description, description.first_line(), "(no description)")),
       if(!immutable,
-         description.lines()
-           .filter(|d| d.match(regex:'^Pull Request: https://.+/pull/(\d+)$'))
-           .map(|d| hyperlink(
-             d.remove_prefix("Pull Request: "),
+         trailers.filter(|t| t.key() == "Pull-Request")
+           .map(|t| hyperlink(
+             t.value(),
              label("bookmark",
-               d.replace(regex:'.*/pull/(\d+)$', '#$1')
+               t.value().replace(regex:'.*/pull/(\d+)$', '#$1')
              ))))
     )
   )

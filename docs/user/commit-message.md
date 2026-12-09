@@ -65,15 +65,17 @@ At various stages, `jj spr` will add metadata to your change description:
 
 1. **After creating a PR**, `jj spr diff` adds:
    ```
-   Pull Request: https://github.com/example/project/pull/123
+   Pull-Request: https://github.com/example/project/pull/123
    ```
    This line tells `jj spr` that a PR exists for this change.
 
 2. **After landing**, `jj spr land` adds:
    ```
-   Reviewed By: github-username-a
+   Reviewed-By: github-username-a
    ```
    This lists the GitHub users who approved the PR.
+
+These fields are written as [git trailers](https://git-scm.com/docs/git-interpret-trailers): one block at the end of the description, keyed with dashes, so `git interpret-trailers` and jj's `trailers` template read them. Descriptions written by older versions of `jj spr` used spaces (`Pull Request:`, `Reviewed By:`, `Cherry Pick:`); those are still read, and the next `jj spr diff`, `amend`, `close` or `format` that touches such a change rewrites it with dashes.
 
 ## Example Lifecycle
 
@@ -93,8 +95,7 @@ Add user authentication
 Implements JWT-based authentication for the API.
 
 Reviewers: alice, bob
-
-Pull Request: https://github.com/example/api/pull/456
+Pull-Request: https://github.com/example/api/pull/456
 ```
 
 ### After `jj spr land` (with bob's approval):
@@ -104,10 +105,8 @@ Add user authentication
 Implements JWT-based authentication for the API.
 
 Reviewers: alice, bob
-
-Reviewed By: bob
-
-Pull Request: https://github.com/example/api/pull/456
+Reviewed-By: bob
+Pull-Request: https://github.com/example/api/pull/456
 ```
 
 ## Jujutsu-Specific Tips

@@ -58,7 +58,7 @@ pub struct DiffOptions {
     #[clap(long)]
     cherry_pick: bool,
 
-    /// Remove the "Cherry Pick:" marker from the commit description and ignore
+    /// Remove the "Cherry-Pick:" marker from the commit description and ignore
     /// it for this invocation. Future `jj spr diff` invocations will behave
     /// as though --cherry-pick was not specified.
     #[clap(long, conflicts_with = "cherry_pick")]
@@ -78,7 +78,7 @@ pub struct DiffOptions {
     pub dry_run: bool,
 }
 
-/// Resolve the effective cherry-pick state from CLI flags and the "Cherry Pick:"
+/// Resolve the effective cherry-pick state from CLI flags and the "Cherry-Pick:"
 /// marker on the commit description.
 ///
 /// When `--cherry-pick` is passed the marker is added (if absent); when
@@ -1355,7 +1355,7 @@ fn linear_base(
 ///   pull request below, and deleting it would close that one.
 ///
 /// `cherry_pick` is whether this diff is a cherry-pick at all, which the
-/// `Cherry Pick:` marker on the commit message answers as much as `--cherry-pick`
+/// `Cherry-Pick:` marker on the commit message answers as much as `--cherry-pick`
 /// does — so pass the resolved answer, not the flag.
 fn determine_base_branch(
     pull_request: Option<&PullRequest>,

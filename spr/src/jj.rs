@@ -15,7 +15,9 @@ use std::{
 use crate::{
     config::Config,
     error::{Error, Result, ResultExt},
-    message::{MessageSection, MessageSectionsMap, build_commit_message, parse_message},
+    message::{
+        MessageSection, MessageSectionsMap, build_commit_message, has_legacy_labels, parse_message,
+    },
 };
 use git2::Oid;
 
@@ -26,7 +28,7 @@ use git2::Oid;
 /// The commits `jj spr diff` pushes to the pull request branches are in the
 /// repository too, and are mutable in the same sense, but they are built from
 /// scratch by [`Jujutsu::create_derived_commit`] and so carry none of the
-/// commit message's sections. Without a `Pull Request` field they cannot be
+/// commit message's sections. Without a `Pull-Request` trailer they cannot be
 /// mistaken for the local change they were made from.
 const LOCAL_CHANGES_REVSET: &str = "mutable()";
 
@@ -388,7 +390,9 @@ impl Jujutsu {
             parent_oid,
             message,
             pull_request_number,
-            message_changed: false,
+            // A description still labelled the old way is written back by
+            // whichever command next rewrites messages, so it gets trailers.
+            message_changed: has_legacy_labels(&message_text),
         })
     }
 
@@ -782,7 +786,7 @@ mod tests {
             create_jujutsu_commit(
                 &repo_path,
                 &format!(
-                    "Change {number}\n\nPull Request: https://github.com/test_owner/test_repo/pull/{number}"
+                    "Change {number}\n\nPull-Request: https://github.com/test_owner/test_repo/pull/{number}"
                 ),
                 &format!("content{number}"),
             );

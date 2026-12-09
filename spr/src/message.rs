@@ -37,9 +37,11 @@ pub fn message_section_label(section: &MessageSection) -> &'static str {
         // name the label that older bodies still carry.
         Stack => "PR Stack",
         Reviewers => "Reviewers",
-        ReviewedBy => "Reviewed By",
-        PullRequest => "Pull Request",
-        CherryPick => "Cherry Pick",
+        // Dashes, not spaces: git and jj only read a line as a trailer when
+        // its key is letters, digits and dashes. See `legacy_label`.
+        ReviewedBy => "Reviewed-By",
+        PullRequest => "Pull-Request",
+        CherryPick => "Cherry-Pick",
     }
 }
 
@@ -60,11 +62,47 @@ pub fn message_section_by_label(label: &str) -> Option<MessageSection> {
         "pr stack" => Some(Stack),
         "reviewer" => Some(Reviewers),
         "reviewers" => Some(Reviewers),
+        "reviewed-by" => Some(ReviewedBy),
+        "pull-request" => Some(PullRequest),
+        "cherry-pick" => Some(CherryPick),
+        label => legacy_label(label),
+    }
+}
+
+/// The section a label spelled with a space instead of a dash names.
+///
+/// Read-only compatibility: jj-spr wrote `Pull Request:`, `Reviewed By:` and
+/// `Cherry Pick:` before it wrote trailers, and descriptions carrying them must
+/// still parse. Nothing writes these labels any more, and a description found
+/// carrying one is rewritten — see [`has_legacy_labels`].
+fn legacy_label(label: &str) -> Option<MessageSection> {
+    use MessageSection::*;
+
+    match label {
         "reviewed by" => Some(ReviewedBy),
         "pull request" => Some(PullRequest),
         "cherry pick" => Some(CherryPick),
         _ => None,
     }
+}
+
+/// The pattern a section's label line matches: the label, then its payload.
+fn label_line_regex() -> &'static lazy_regex::Regex {
+    lazy_regex::regex!(r#"^\s*([\w\s-]+?)\s*:\s*(.*)$"#)
+}
+
+/// Whether `msg` labels a section the way jj-spr did before it wrote trailers,
+/// so that writing it back would change it.
+///
+/// A commit is only rewritten when something marks its message changed; this is
+/// what marks the ones still carrying an old label, so that the next command to
+/// touch them writes them in the form git and jj read as trailers.
+pub fn has_legacy_labels(msg: &str) -> bool {
+    msg.lines().any(|line| {
+        label_line_regex()
+            .captures(line.trim_end())
+            .is_some_and(|caps| legacy_label(&caps[1].to_ascii_lowercase()).is_some())
+    })
 }
 
 /// Markers delimiting the generated [`MessageSection::Stack`] in a PR body.
@@ -137,7 +175,7 @@ fn rfind_line(msg: &str, marker: &str) -> Option<usize> {
 }
 
 pub fn parse_message(msg: &str, top_section: MessageSection) -> MessageSectionsMap {
-    let regex = lazy_regex::regex!(r#"^\s*([\w\s]+?)\s*:\s*(.*)$"#);
+    let regex = label_line_regex();
 
     // Only a PR body carries a stack section, so only a PR body is searched for
     // one. A commit message that merely quotes the markers — this feature's own
@@ -214,13 +252,25 @@ fn append_to_message_section(
 pub fn build_message(section_texts: &MessageSectionsMap, sections: &[MessageSection]) -> String {
     let mut result = String::new();
     let mut display_label = false;
+    // Whether the last section written was a one-line `Label: value`.
+    let mut in_trailer_block = false;
 
     for section in sections {
         let value = section_texts.get(section);
         if let Some(text) = value {
-            if !result.is_empty() {
+            let is_trailer = section != &MessageSection::Stack
+                && display_label_for(section, display_label)
+                && !text.contains('\n');
+
+            // Consecutive one-line labelled sections share a paragraph: git and
+            // jj read trailers only from the message's last paragraph, and only
+            // when every line of it is one. Anything else gets a paragraph of
+            // its own, which also keeps a multi-line value from spoiling the
+            // trailer block.
+            if !result.is_empty() && !(is_trailer && in_trailer_block) {
                 result.push('\n');
             }
+            in_trailer_block = is_trailer;
 
             // The stack section is delimited by markers rather than a label —
             // see STACK_BEGIN. Its text is free-form, so it is written out
@@ -230,20 +280,13 @@ pub fn build_message(section_texts: &MessageSectionsMap, sections: &[MessageSect
                 continue;
             }
 
-            if section != &MessageSection::Title && section != &MessageSection::Summary {
-                // Once we encounter a section that's neither Title nor Summary,
-                // we start displaying the labels.
-                display_label = true;
-            }
+            display_label = display_label_for(section, display_label);
 
             if display_label {
-                let label = message_section_label(section);
-                result.push_str(label);
-                result.push_str(if label.len() + text.len() > 76 || text.contains('\n') {
-                    ":\n"
-                } else {
-                    ": "
-                });
+                // A long value stays on the label's line: a trailer cannot
+                // start on the line after its key.
+                result.push_str(message_section_label(section));
+                result.push_str(if text.contains('\n') { ":\n" } else { ": " });
             }
 
             result.push_str(text);
@@ -252,6 +295,13 @@ pub fn build_message(section_texts: &MessageSectionsMap, sections: &[MessageSect
     }
 
     result.trim().to_owned()
+}
+
+/// Whether `build_message` labels `section`, given whether it labelled the one
+/// before: once a section that is neither Title nor Summary has been written,
+/// every section after it is labelled.
+fn display_label_for(section: &MessageSection, displaying: bool) -> bool {
+    displaying || (section != &MessageSection::Title && section != &MessageSection::Summary)
 }
 
 /// Build the message for the local commit.
@@ -505,7 +555,7 @@ PR stack, review from the bottom up:
         assert!(!message.contains("Stack"), "message was: {message}");
         assert!(!message.contains("#122"), "message was: {message}");
         assert!(message.contains("the summary"));
-        assert!(message.contains("Pull Request: https://github.com/o/r/pull/122"));
+        assert!(message.contains("Pull-Request: https://github.com/o/r/pull/122"));
     }
 
     /// Nor the squash-merge message that `jj spr land` writes.
@@ -718,14 +768,14 @@ PR stack, review from the bottom up:
         ]
         .into();
         let output = build_commit_message(&map);
-        // Cherry Pick must appear after Pull Request
-        let pr_pos = output.find("Pull Request:").unwrap();
-        let cp_pos = output.find("Cherry Pick:").unwrap();
+        // Cherry-Pick must appear after Pull-Request
+        let pr_pos = output.find("Pull-Request:").unwrap();
+        let cp_pos = output.find("Cherry-Pick:").unwrap();
         assert!(
             cp_pos > pr_pos,
-            "Cherry Pick should appear below Pull Request"
+            "Cherry-Pick should appear below Pull-Request"
         );
-        assert!(output.ends_with("Cherry Pick: true"));
+        assert!(output.ends_with("Cherry-Pick: true"));
     }
 
     #[test]
@@ -762,8 +812,153 @@ PR stack, review from the bottom up:
         .into();
         let body = build_github_body_for_merging(&map);
         assert!(
-            !body.contains("Cherry Pick"),
-            "GitHub body should not contain Cherry Pick marker"
+            !body.contains("Cherry-Pick") && !body.contains("Cherry Pick"),
+            "GitHub body should not contain Cherry-Pick marker"
+        );
+    }
+
+    /// The labelled sections of `msg`, as `git interpret-trailers` reads them.
+    fn git_trailers(msg: &str) -> String {
+        use std::io::Write;
+
+        let mut child = std::process::Command::new("git")
+            .args(["interpret-trailers", "--parse"])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .expect("git runs");
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(msg.as_bytes())
+            .unwrap();
+        String::from_utf8(child.wait_with_output().unwrap().stdout).unwrap()
+    }
+
+    fn every_trailer_section() -> MessageSectionsMap {
+        [
+            (MessageSection::Title, "My title".to_string()),
+            (MessageSection::Summary, "Some summary".to_string()),
+            (MessageSection::Reviewers, "alice, bob".to_string()),
+            (MessageSection::ReviewedBy, "bob".to_string()),
+            (
+                MessageSection::PullRequest,
+                // Longer than a line used to be allowed to run before its
+                // value was moved below the label.
+                "https://github.com/a-rather-long-organisation/a-rather-long-repository/pull/12345"
+                    .to_string(),
+            ),
+            (MessageSection::CherryPick, "true".to_string()),
+        ]
+        .into()
+    }
+
+    /// Every labelled section reaches git as a trailer, which needs them all
+    /// in the last paragraph, each keyed without a space.
+    #[test]
+    fn test_commit_message_sections_are_git_trailers() {
+        let message = build_commit_message(&every_trailer_section());
+
+        assert_eq!(
+            git_trailers(&message),
+            "Reviewers: alice, bob\n\
+             Reviewed-By: bob\n\
+             Pull-Request: https://github.com/a-rather-long-organisation/a-rather-long-repository/pull/12345\n\
+             Cherry-Pick: true\n",
+            "message was: {message}"
+        );
+    }
+
+    /// The squash-merge message `jj spr land` writes carries them too.
+    #[test]
+    fn test_merge_message_sections_are_git_trailers() {
+        let message = build_github_body_for_merging(&every_trailer_section());
+
+        assert!(
+            git_trailers(&message).contains("Pull-Request: https://"),
+            "message was: {message}"
+        );
+    }
+
+    /// A value spanning lines cannot be a trailer. It gets a paragraph of its
+    /// own rather than sitting in the trailer block, where one line that is
+    /// not a trailer would stop git reading any of them.
+    #[test]
+    fn test_a_multi_line_section_does_not_spoil_the_trailers() {
+        let mut sections = every_trailer_section();
+        sections.insert(MessageSection::Reviewers, "alice,\nbob".to_string());
+
+        let message = build_commit_message(&sections);
+
+        assert!(
+            git_trailers(&message).contains("Pull-Request: https://"),
+            "message was: {message}"
+        );
+        assert_eq!(
+            parse_message(&message, MessageSection::Title).get(&MessageSection::Reviewers),
+            Some(&"alice,\nbob".to_string())
+        );
+    }
+
+    /// Descriptions written before the labels took dashes still parse, and
+    /// are written back with them.
+    #[test]
+    fn test_labels_with_a_space_are_read_and_rewritten_with_a_dash() {
+        let old = "My title\n\nSome summary\n\nReviewed By: bob\n\n\
+                   Pull Request: https://github.com/x/y/pull/1\n\nCherry Pick: true";
+
+        let sections = parse_message(old, MessageSection::Title);
+        assert_eq!(
+            sections
+                .get(&MessageSection::ReviewedBy)
+                .map(String::as_str),
+            Some("bob")
+        );
+        assert_eq!(
+            sections
+                .get(&MessageSection::PullRequest)
+                .map(String::as_str),
+            Some("https://github.com/x/y/pull/1")
+        );
+        assert_eq!(
+            sections
+                .get(&MessageSection::CherryPick)
+                .map(String::as_str),
+            Some("true")
+        );
+
+        assert_eq!(
+            build_commit_message(&sections),
+            "My title\n\nSome summary\n\nReviewed-By: bob\n\
+             Pull-Request: https://github.com/x/y/pull/1\nCherry-Pick: true"
+        );
+    }
+
+    #[test]
+    fn test_has_legacy_labels() {
+        assert!(has_legacy_labels("t\n\nPull Request: https://x/1"));
+        assert!(has_legacy_labels("t\n\nReviewed By: bob"));
+        assert!(has_legacy_labels("t\n\ncherry pick: true"));
+
+        assert!(!has_legacy_labels("t\n\nPull-Request: https://x/1"));
+        assert!(!has_legacy_labels("t\n\nReviewers: alice"));
+        assert!(!has_legacy_labels("t\n\nSee the pull request for more"));
+        // Ordinary prose that happens to end in a colon after other words is
+        // not a label jj-spr wrote.
+        assert!(!has_legacy_labels("t\n\nOpen a pull request: then wait"));
+    }
+
+    /// What jj-spr writes now is what it would write again, so a migrated
+    /// description is not rewritten a second time.
+    #[test]
+    fn test_a_written_message_has_no_legacy_labels() {
+        let message = build_commit_message(&every_trailer_section());
+
+        assert!(!has_legacy_labels(&message), "message was: {message}");
+        assert_eq!(
+            build_commit_message(&parse_message(&message, MessageSection::Title)),
+            message
         );
     }
 

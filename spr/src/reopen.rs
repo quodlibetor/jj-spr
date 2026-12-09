@@ -215,7 +215,7 @@ pub fn cannot_be_put_back(number: u64, why: Reopenable) -> Error {
              remote, so GitHub will not reopen it: the branch would have to come \
              back at the exact commit the Pull Request records, and a branch put \
              back at any other commit is refused. Open a new Pull Request for the \
-             change instead, by removing the 'Pull Request' section from its \
+             change instead, by removing the 'Pull-Request' trailer from its \
              commit message."
         )),
         Reopenable::ItWasClosedOnPurpose => Error::new(format!(
@@ -223,7 +223,7 @@ pub fn cannot_be_put_back(number: u64, why: Reopenable) -> Error {
              are on the remote — so it was closed deliberately rather than by a \
              branch going missing, and reopening it is not jj-spr's to decide. \
              Reopen it on GitHub, or open a new Pull Request for the change by \
-             removing the 'Pull Request' section from its commit message."
+             removing the 'Pull-Request' trailer from its commit message."
         )),
         // Reachable only by a caller that asked this what to say about a pull
         // request it could have repaired. Spelled out rather than matched with a
