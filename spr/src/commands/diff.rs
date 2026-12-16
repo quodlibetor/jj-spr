@@ -16,7 +16,7 @@ use crate::{
         PullRequestState, PullRequestUpdate,
     },
     jj::{PreparedCommit, StackChange},
-    message::{MessageSection, build_stack_section, validate_commit_message},
+    message::{MessageSection, build_message, build_stack_section, validate_commit_message},
     native_stacks::{
         ChainLink, DissolveReason, Reconciliation, StackSession, dissolve_any_stack_holding,
         numbers,
@@ -49,7 +49,8 @@ pub struct DiffOptions {
     draft: bool,
 
     /// Message to be used for commits updating existing pull requests (e.g.
-    /// 'rebase' or 'review comments')
+    /// 'rebase' or 'review comments'). Ignored for the first commit on a pull
+    /// request branch, which always carries the local commit's title and summary
     #[clap(long, short = 'm')]
     message: Option<String>,
 
@@ -2075,12 +2076,28 @@ async fn plan_change(
         .as_ref()
         .is_none_or(|rebuilt| rebuilt.tip_tree != new_head_tree);
 
-    let mut github_commit_message = opts.message.clone();
-    if pull_request.is_some()
-        && github_commit_message.is_none()
-        && !opts.dry_run
-        && commits_the_tree
-    {
+    // Whether the commit this run makes is the first one the branch carries of
+    // its own: the branch of a pull request being opened, or one a rebuild had
+    // to start again from its base. GitHub words a squash from such a commit
+    // when it is the only one — which is what a stack merge lands — so it
+    // carries the change's local description, and neither `--message` nor the
+    // prompt is asked for it: either would end up as the landed message. Only
+    // the title and summary: the trailers are review bookkeeping and would land
+    // with it too.
+    let starts_branch = pull_request.is_none()
+        || rebuilt
+            .as_ref()
+            .is_some_and(|rebuilt| rebuilt.tip == pr_base_parent.unwrap_or(pr_base_oid));
+
+    let mut github_commit_message = if starts_branch {
+        Some(build_message(
+            message,
+            &[MessageSection::Title, MessageSection::Summary],
+        ))
+    } else {
+        opts.message.clone()
+    };
+    if !starts_branch && github_commit_message.is_none() && !opts.dry_run && commits_the_tree {
         // The prompt comes while the whole run is being planned, so it has to
         // say which change it is asking about.
         output("✏️", &format!("{short_id} {title}"))?;

@@ -1366,8 +1366,7 @@ impl Local {
     /// Run `jj spr diff` over the whole local stack.
     ///
     /// No `-m`, which is what opening a pull request looks like: the first commit
-    /// on a branch takes the local change's description, and a message given here
-    /// would stand in for it.
+    /// on a branch takes the local change's title and summary whatever `-m` says.
     async fn diff(&self, gh: &FakeGitHub, config: &Config) -> Result<()> {
         self.diff_with(gh, config, &["--all", "-r", "trunk()..@"])
             .await
@@ -1504,6 +1503,39 @@ impl Local {
                 commit.parent_count(),
                 commit.summary().ok().flatten().unwrap_or_default()
             )
+        })
+        .collect()
+    }
+
+    /// The whole message of each commit `head` carries past `base`, oldest
+    /// first.
+    fn messages_ahead(&self, base: &str, head: &str) -> Vec<String> {
+        let repo = git2::Repository::open(&self.remote).expect("the remote repository");
+        let base = repo
+            .revparse_single(&format!("refs/heads/{base}"))
+            .expect("the base branch")
+            .id();
+        let head = repo
+            .revparse_single(&format!("refs/heads/{head}"))
+            .expect("the head branch")
+            .id();
+
+        let mut walk = repo.revwalk().expect("a revwalk");
+        walk.push(head).expect("pushing the head");
+        walk.hide(base).expect("hiding the base");
+        walk.set_sorting(git2::Sort::TOPOLOGICAL | git2::Sort::REVERSE)
+            .expect("sorting");
+
+        walk.map(|oid| {
+            let commit = repo
+                .find_commit(oid.expect("a commit id"))
+                .expect("a commit");
+
+            commit
+                .message()
+                .expect("a UTF-8 message")
+                .trim()
+                .to_string()
         })
         .collect()
     }
@@ -1833,6 +1865,74 @@ async fn switching_to_linear_rebase_rebuilds_a_merge_shaped_branch() {
         local.files_changed(&bottom, &top),
         vec![slug("migrate top")],
         "the top should still be reviewing its own change and nothing else"
+    );
+}
+
+/// The first commit on a pull request branch carries the local description,
+/// whatever `--message` says: GitHub words a squash of a one-commit pull
+/// request from it.
+#[tokio::test]
+async fn opening_a_pull_request_ignores_the_message() {
+    let local = Local::new();
+    let config = local.config(BaseStrategy::LinearRebase, StackDisplay::None);
+    let gh = local.github(&config);
+
+    local.stack(&["opened"]);
+    local
+        .diff_with(&gh, &config, &["-r", "@", "-m", "not the description"])
+        .await
+        .expect("the push");
+
+    assert_eq!(
+        local.messages_ahead("main", &gh.head_of(1)),
+        vec!["opened\n\nthe summary of opened.".to_string()],
+        "the first commit should carry the local description, not the message"
+    );
+}
+
+/// A branch a rebuild has to start again from its base gets the local title
+/// and summary on the one commit it carries, not the message the run was given:
+/// that commit is all GitHub would squash.
+#[tokio::test]
+async fn a_rebuilt_branch_starts_again_with_the_local_description() {
+    let local = Local::new();
+    let linear = local.config(BaseStrategy::Linear, StackDisplay::None);
+    let gh = local.github(&linear);
+
+    local.stack(&["restart bottom", "restart top"]);
+    local.diff(&gh, &linear).await.expect("the push");
+
+    let (bottom, top) = (gh.head_of(1), gh.head_of(2));
+
+    // A merge commit on the top's branch, which `linear-rebase` cannot replay.
+    run("jj", &["edit", "@-"], &local.repo);
+    local.write("restart bottom", "amended once");
+    run("jj", &["edit", "@+"], &local.repo);
+    local.amend(&gh, &linear, "amend").await.expect("the amend");
+
+    let rebasing = local.config(BaseStrategy::LinearRebase, StackDisplay::None);
+    run("jj", &["edit", "@-"], &local.repo);
+    local.write("restart bottom", "amended twice");
+    run("jj", &["edit", "@+"], &local.repo);
+    local
+        .amend(&gh, &rebasing, "not the description")
+        .await
+        .expect("the rebuilding push");
+
+    assert!(
+        run(
+            "jj",
+            &["log", "--no-graph", "-r", "@", "-T", "description"],
+            &local.repo
+        )
+        .contains("Pull-Request:"),
+        "the local change should carry a trailer for the branch to leave out"
+    );
+    assert_eq!(
+        local.messages_ahead(&bottom, &top),
+        vec!["restart top\n\nthe summary of restart top.".to_string()],
+        "the rebuilt branch should be one commit carrying the title and summary, \
+         and no trailers"
     );
 }
 
