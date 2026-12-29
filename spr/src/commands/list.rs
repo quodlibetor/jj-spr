@@ -53,7 +53,8 @@ pub struct ListOptions {
     /// List only the pull requests local changes name, without asking GitHub
     /// anything or needing a token, and without snapshotting the working copy.
     /// What only GitHub knows is left out, including whether a pull request is
-    /// still open.
+    /// still open. Where several changes name one pull request, the one closest
+    /// to what is pushed is compared.
     #[clap(long)]
     local: bool,
 }

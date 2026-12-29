@@ -57,8 +57,8 @@ pub enum Code {
 }
 
 impl Code {
-    /// How much a code asks of the reader, for choosing between several local
-    /// copies of one pull request.
+    /// How much a code asks of the reader, for choosing between the commits of
+    /// a divergent change.
     fn urgency(self) -> u8 {
         match self {
             Code::Same => 0,
@@ -66,6 +66,19 @@ impl Code {
             Code::Unknown => 2,
             Code::Changed => 3,
             Code::Conflict => 4,
+        }
+    }
+
+    /// How far a change is from what is pushed, for choosing between changes
+    /// that name one pull request. One that could not be compared may be any
+    /// distance away, so whatever is known of another is better.
+    fn distance(self) -> u8 {
+        match self {
+            Code::Same => 0,
+            Code::Rebased => 1,
+            Code::Changed => 2,
+            Code::Conflict => 3,
+            Code::Unknown => 4,
         }
     }
 }
@@ -89,7 +102,7 @@ pub struct LocalState {
     /// Why the code is `unknown`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reason: Option<&'static str>,
-    /// How many local changes name the pull request, where it is more than one.
+    /// How many local commits name the pull request, where it is more than one.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub copies: Option<usize>,
 }
@@ -108,9 +121,8 @@ pub struct Pushed {
 /// GitHub was not asked, and the branches are the recorded ones instead: see
 /// [`crate::pull_links`].
 ///
-/// Where several local changes name one pull request (a divergent change, or a
-/// copy that kept the trailer), the one furthest from what is pushed is
-/// reported, so that work not pushed is never hidden by a copy that is.
+/// Where several local commits name one pull request, one is reported: see
+/// [`choose`].
 pub fn local_states(
     jj: &Jujutsu,
     config: &Config,
@@ -119,8 +131,7 @@ pub fn local_states(
 ) -> Result<HashMap<u64, LocalState>> {
     let comparison = Comparison::new(jj, config, changes, pushed)?;
 
-    let mut states: HashMap<u64, LocalState> = HashMap::new();
-    let mut copies: HashMap<u64, usize> = HashMap::new();
+    let mut named: HashMap<u64, Vec<&PreparedCommit>> = HashMap::new();
     for change in changes {
         let Some(number) = change.pull_request_number else {
             continue;
@@ -130,21 +141,84 @@ pub fn local_states(
             continue;
         }
 
-        *copies.entry(number).or_default() += 1;
-        let state = comparison.state(change, number)?;
-        match states.get(&number) {
-            Some(known) if known.code.urgency() >= state.code.urgency() => {}
-            _ => {
-                states.insert(number, state);
-            }
-        }
+        named.entry(number).or_default().push(change);
     }
 
-    for (number, state) in &mut states {
-        state.copies = copies.get(number).copied().filter(|&count| count > 1);
+    let mut states = HashMap::new();
+    for (number, commits) in named {
+        let state = if let [change] = commits[..] {
+            Some(comparison.state(change, number)?)
+        } else {
+            let copies = commits
+                .into_iter()
+                .map(|change| {
+                    Ok(LocalCopy {
+                        state: comparison.state(change, number)?,
+                        base: comparison.base_line(change, number),
+                    })
+                })
+                .collect::<Result<Vec<_>>>()?;
+            choose(copies)
+        };
+        states.extend(state.map(|state| (number, state)));
     }
 
     Ok(states)
+}
+
+/// One of the local commits that name a pull request.
+struct LocalCopy {
+    state: LocalState,
+    base: BaseLine,
+}
+
+/// Where the local changes a copy is stacked on start, best first.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum BaseLine {
+    /// At a commit the pull request's branch was built on.
+    Pushed,
+    /// Further along the default branch, where a rebase takes a change.
+    Newer,
+    /// On another branch, such as a release line, or before the pull request.
+    Elsewhere,
+}
+
+/// Which copy speaks for the pull request.
+///
+/// Different changes that name it are the pull request's own and copies made of
+/// it that kept the trailer, a backport say. Those differ for reasons of their
+/// own, so the change closest to what is pushed is the one it was pushed from.
+///
+/// The commits of one divergent change are the same work, and either may hold
+/// an edit that is not pushed. There the furthest is taken, first.
+///
+/// Neither goes by the order jj lists them in, which every edit alters.
+fn choose(copies: Vec<LocalCopy>) -> Option<LocalState> {
+    let count = copies.len();
+    let mut changes: HashMap<String, Vec<LocalCopy>> = HashMap::new();
+    for copy in copies {
+        changes
+            .entry(copy.state.change.clone())
+            .or_default()
+            .push(copy);
+    }
+
+    let mut chosen = changes
+        .into_values()
+        .filter_map(|commits| {
+            commits.into_iter().min_by_key(|copy| {
+                let urgency = std::cmp::Reverse(copy.state.code.urgency());
+                (urgency, copy.base, copy.state.commit.clone())
+            })
+        })
+        .min_by_key(|copy| {
+            let distance = copy.state.code.distance();
+            (distance, copy.base, copy.state.change.clone())
+        })?
+        .state;
+    chosen.copies = Some(count).filter(|&count| count > 1);
+
+    Some(chosen)
 }
 
 /// The title and body `jj spr diff --update-message` would write for `message`,
@@ -249,6 +323,41 @@ impl<'a> Comparison<'a> {
         match self.pushed {
             Some(pushed) => pushed.get(&number).map(|pushed| pushed.head_oid),
             None => pull_links::head(self.repo, self.config, number),
+        }
+    }
+
+    /// Where the stack `change` is in starts, next to where the pull request
+    /// does.
+    ///
+    /// The commits of a release line jj tracks are local changes like any other,
+    /// so a stack on one seems to start where that line left the default branch.
+    /// That is before the pull request does, unless the line is newer.
+    fn base_line(&self, change: &PreparedCommit, number: u64) -> BaseLine {
+        let base = self
+            .changes_below(change)
+            .last()
+            .map_or(change.parent_oid, |bottom| bottom.parent_oid);
+        let contains = |tip: Oid, commit: Oid| {
+            self.repo
+                .merge_base(tip, commit)
+                .is_ok_and(|common| common == commit)
+        };
+        let (Some(head), Some(master)) = (self.head(number), self.master) else {
+            return BaseLine::Elsewhere;
+        };
+        let is_before_the_pull_request = self
+            .repo
+            .merge_base(head, master)
+            .map_or(true, |start| !contains(base, start));
+
+        if is_before_the_pull_request {
+            BaseLine::Elsewhere
+        } else if contains(head, base) {
+            BaseLine::Pushed
+        } else if contains(master, base) {
+            BaseLine::Newer
+        } else {
+            BaseLine::Elsewhere
         }
     }
 
@@ -944,6 +1053,91 @@ mod tests {
             paths.into_iter().collect::<Vec<_>>(),
             vec![vec![b"a".to_vec()], vec![b"a".to_vec(), b"f".to_vec()]]
         );
+    }
+
+    /// The commit chosen out of copies given as `(code, base, change, commit)`,
+    /// whichever order they come in.
+    fn chosen(copies: &[(Code, BaseLine, &str, &str)]) -> (String, Option<usize>) {
+        let choose = |copies: &mut dyn Iterator<Item = &(Code, BaseLine, &str, &str)>| {
+            let copies = copies
+                .map(|&(code, base, change, commit)| LocalCopy {
+                    state: LocalState {
+                        code,
+                        pushed_head: None,
+                        commit: commit.to_string(),
+                        change: change.to_string(),
+                        title: None,
+                        body: String::new(),
+                        reason: None,
+                        copies: None,
+                    },
+                    base,
+                })
+                .collect();
+            let state = choose(copies).unwrap();
+            (state.commit, state.copies)
+        };
+        let forwards = choose(&mut copies.iter());
+        assert_eq!(choose(&mut copies.iter().rev()), forwards);
+        forwards
+    }
+
+    #[test]
+    fn the_closest_change_is_chosen_and_the_furthest_of_its_commits() {
+        use BaseLine::*;
+        use Code::*;
+
+        let order = [Same, Rebased, Changed, Conflict, Unknown];
+        for (position, &closer) in order.iter().enumerate() {
+            for &further in &order[position + 1..] {
+                // However good its base and early its id.
+                let copies = [(further, Pushed, "a", "1"), (closer, Elsewhere, "b", "2")];
+                assert_eq!(chosen(&copies), ("2".to_string(), Some(2)));
+            }
+        }
+        let order = [Conflict, Changed, Unknown, Rebased, Same];
+        for (position, &further) in order.iter().enumerate() {
+            for &closer in &order[position + 1..] {
+                let copies = [(closer, Pushed, "a", "1"), (further, Elsewhere, "a", "2")];
+                assert_eq!(chosen(&copies), ("2".to_string(), Some(2)));
+            }
+        }
+
+        // The change is as far away as the furthest of its commits, which here
+        // puts the backport ahead of it.
+        let copies = [
+            (Same, Pushed, "a", "1"),
+            (Changed, Pushed, "a", "2"),
+            (Rebased, Elsewhere, "b", "3"),
+        ];
+        assert_eq!(chosen(&copies), ("3".to_string(), Some(3)));
+    }
+
+    #[test]
+    fn a_tie_goes_to_the_better_base_and_then_to_the_lower_id() {
+        use BaseLine::*;
+
+        let order = [Pushed, Newer, Elsewhere];
+        for (position, &better) in order.iter().enumerate() {
+            for &worse in &order[position + 1..] {
+                let copies = [
+                    (Code::Changed, worse, "a", "1"),
+                    (Code::Changed, better, "b", "2"),
+                ];
+                assert_eq!(chosen(&copies), ("2".to_string(), Some(2)));
+            }
+        }
+        let copies = [
+            (Code::Changed, Newer, "a", "2"),
+            (Code::Changed, Newer, "b", "1"),
+        ];
+        assert_eq!(chosen(&copies), ("2".to_string(), Some(2)));
+        let copies = [
+            (Code::Changed, Newer, "a", "2"),
+            (Code::Changed, Newer, "a", "1"),
+        ];
+        assert_eq!(chosen(&copies), ("1".to_string(), Some(2)));
+        assert_eq!(chosen(&copies[..1]), ("2".to_string(), None));
     }
 
     #[test]

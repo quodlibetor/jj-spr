@@ -4511,61 +4511,262 @@ async fn an_empty_change_pushed_as_it_is_is_the_same() {
     }
 }
 
-/// Of several local changes naming one pull request, the one with work that is
-/// not pushed is reported, whichever jj lists first.
-#[tokio::test]
-async fn the_copy_with_unpushed_work_is_the_one_reported() {
-    let local = Local::new();
-    let config = local.config(BaseStrategy::LinearRebase, StackDisplay::None);
-    let gh = local.github(&config);
-    local.stack(&["first"]);
-    local.diff(&gh, &config).await.expect("the push");
+impl Local {
+    /// Push a release line that left the default branch before the one commit
+    /// `advance_master` gives it here, and has a commit of its own. jj counts the
+    /// commits of a branch it tracks among the local changes.
+    fn release_line(&self, is_tracked: bool) {
+        self.run_jj(&["new", "main@origin", "-m", "release"]);
+        std::fs::write(self.repo.join("release"), "release\n").expect("a test file");
+        self.run_jj(&["bookmark", "create", "release", "-r", "@"]);
+        self.run_jj(&["git", "push", "-b", "release"]);
+        if !is_tracked {
+            // What a fetch leaves of a branch nobody here works on.
+            self.run_jj(&["bookmark", "untrack", "release", "--remote", "origin"]);
+        }
+        self.run_jj(&["new", "root()"]);
+        self.advance_master("landed", "landed\n");
+    }
 
-    local.run_jj(&["duplicate", "@"]);
-    assert_eq!(local.codes(&gh, &config), [Code::Same]);
-    assert_eq!(local.states_offline(&config)[&1].copies, Some(2));
+    fn id(&self, revset: &str, template: &str) -> String {
+        run(
+            "jj",
+            &["log", "--no-graph", "-r", revset, "-T", template],
+            &self.repo,
+        )
+    }
 
-    for other in ["", " ~ @"] {
-        local.run_jj(&["edit", &format!("latest({}{other})", titled("first"))]);
-        local.write("first", "amended");
-        local.run_jj(&["status"]);
-        assert_eq!(local.codes(&gh, &config), [Code::Changed]);
-        assert_eq!(local.states_offline(&config)[&1].copies, Some(2));
-        local.write("first", "first");
-        local.run_jj(&["status"]);
-        assert_eq!(local.codes(&gh, &config), [Code::Same]);
+    /// Copy a change onto the release line, trailer and all, and edit the copy.
+    /// Returns the change id of the copy.
+    fn backport(&self, change: &str) -> String {
+        self.run_jj(&["duplicate", change, "-o", "release@origin"]);
+        self.run_jj(&["edit", "children(release@origin)"]);
+        self.write("first", "for the release");
+        self.run_jj(&["status"]);
+        self.id("@", "change_id.short()")
+    }
+
+    /// Give the change being edited an id in the lower or the upper half of all
+    /// ids, so that a tie the id would settle is not settled by chance. Returns
+    /// the new id.
+    fn renamed(&self, is_lower: bool) -> String {
+        loop {
+            self.run_jj(&["metaedit", "--update-change-id", "-r", "@"]);
+            let id = self.id("@", "change_id.short()");
+            // jj writes ids in the letters from `k` to `z`.
+            if (id.as_str() < "s") == is_lower {
+                return id;
+            }
+        }
+    }
+
+    /// The change reported for the first pull request, once it is known to be
+    /// the same with GitHub and without.
+    fn reported(&self, gh: &FakeGitHub, config: &Config) -> LocalState {
+        self.codes(gh, config);
+        self.states_offline(config)
+            .remove(&1)
+            .expect("the first pull request")
     }
 }
 
-/// A divergent change is two commits with one change id, and is treated as any
-/// other two copies.
+/// A backport is another change that kept the trailer. It differs from what was
+/// pushed for a reason of its own, and says nothing about whether the pull
+/// request's own change is up to date, whether or not jj tracks the release line.
 #[tokio::test]
-async fn a_divergent_change_is_reported_once() {
+async fn a_backport_does_not_speak_for_the_change_it_copies() {
+    for is_tracked in [false, true] {
+        let local = Local::new();
+        let config = local.config(BaseStrategy::LinearRebase, StackDisplay::None);
+        let gh = local.github(&config);
+        local.release_line(is_tracked);
+        local.stack(&["first"]);
+        local.diff(&gh, &config).await.expect("the push");
+        // The id would settle it for the backport.
+        let original = local.renamed(false);
+        local.backport(&original);
+        let backport = local.renamed(true);
+
+        let check = |code: Code| {
+            let state = local.reported(&gh, &config);
+            assert_eq!((state.code, &state.change), (code, &original));
+            assert_eq!(state.commit, local.id(&original, "commit_id"));
+            assert_eq!(state.title.as_deref(), Some("first"));
+            assert_eq!(state.body, "the summary of first.");
+            assert_eq!(state.copies, Some(2));
+        };
+        // The backport is retitled, so that whose title is reported shows.
+        let message = local.id("@", "description");
+        local.run_jj(&["describe", "-m", &message.replace("first", "backport")]);
+        check(Code::Same);
+
+        local.advance_master("newer", "newer\n");
+        local.run_jj(&["rebase", "-r", &original, "-o", "main@origin"]);
+        check(Code::Rebased);
+
+        // Both differ now, and only one is where the pull request is going.
+        local.run_jj(&["edit", &original]);
+        local.write("first", "amended");
+        local.run_jj(&["status"]);
+        check(Code::Changed);
+
+        // The one of them jj lists first is the other way about.
+        local.run_jj(&["edit", &backport]);
+        local.write("first", "for the release again");
+        local.run_jj(&["status"]);
+        check(Code::Changed);
+    }
+}
+
+/// A pull request into a release line has its own change there, and the copy is
+/// the one on the default branch.
+#[tokio::test]
+async fn a_copy_on_the_default_branch_does_not_speak_for_a_change_on_a_release_line() {
+    for is_tracked in [false, true] {
+        let local = Local::new();
+        let config = local.config(BaseStrategy::LinearRebase, StackDisplay::None);
+        local.release_line(is_tracked);
+        let into_release = Config {
+            master_ref: config.new_github_branch("release"),
+            ..config.clone()
+        };
+        let gh = local.github(&into_release);
+        local.stack(&["first"]);
+        local.run_jj(&["rebase", "-r", "@", "-o", "release@origin"]);
+        local
+            .diff_with(&gh, &into_release, &["-r", "@"])
+            .await
+            .expect("the push");
+        local.write("first", "amended");
+        // The id would settle it for the copy.
+        let original = local.renamed(false);
+
+        local.run_jj(&["duplicate", "@", "-o", "main@origin"]);
+        local.run_jj(&["edit", "children(main@origin) ~ empty()"]);
+        local.write("first", "for the default branch");
+        let copy = local.renamed(true);
+        assert_ne!(original, copy);
+
+        let state = local.reported(&gh, &config);
+        assert_eq!((state.code, state.copies), (Code::Changed, Some(2)));
+        assert_eq!(state.change, original);
+    }
+}
+
+/// A copy that was not edited is closer than an original that was.
+#[tokio::test]
+async fn the_copy_closest_to_what_is_pushed_is_the_one_reported() {
     let local = Local::new();
     let config = local.config(BaseStrategy::LinearRebase, StackDisplay::None);
     let gh = local.github(&config);
     local.stack(&["first"]);
     local.diff(&gh, &config).await.expect("the push");
+    local.run_jj(&["duplicate", "@"]);
 
-    let before = run(
-        "jj",
-        &["op", "log", "-n1", "--no-graph", "-T", "id.short()"],
-        &local.repo,
-    );
-    local.write("first", "one way");
+    for other in ["", " ~ @"] {
+        local.run_jj(&["edit", &format!("latest({}{other})", titled("first"))]);
+        let edited = local.id("@", "change_id.short()");
+        local.write("first", "amended");
+        local.run_jj(&["status"]);
+        let state = local.reported(&gh, &config);
+        assert_eq!((state.code, state.copies), (Code::Same, Some(2)));
+        assert_ne!(state.change, edited);
+        local.write("first", "first");
+        local.run_jj(&["status"]);
+    }
+}
+
+/// Nothing tells two such copies apart, so the choice has to be one that touching
+/// either does not change: jj lists the last one touched first.
+#[tokio::test]
+async fn a_tie_between_copies_is_settled_the_same_way_every_time() {
+    let local = Local::new();
+    let config = local.config(BaseStrategy::LinearRebase, StackDisplay::None);
+    let gh = local.github(&config);
+    local.stack(&["first"]);
+    local.diff(&gh, &config).await.expect("the push");
+    let original = local.id("@", "change_id.short()");
+    local.run_jj(&["duplicate", "@"]);
+    let copy = local.id(&format!("{} ~ @", titled("first")), "change_id.short()");
+
+    local.run_jj(&["edit", &copy]);
+    local.write("first", "amended");
     local.run_jj(&["status"]);
-    local.run_jj(&["--at-op", &before, "describe", "-m", &{
-        let message = run(
+
+    let mut listed_first = Vec::new();
+    let mut reported = Vec::new();
+    for (round, change) in [&original, &copy, &original, &copy].into_iter().enumerate() {
+        local.run_jj(&["edit", change]);
+        local.write("first", &format!("amended {round}"));
+        local.run_jj(&["status"]);
+        let jj = local.jj();
+        let changes = jj.get_local_changes(&config).expect("the local changes");
+        listed_first.push(changes[0].oid);
+        let state = local.reported(&gh, &config);
+        assert_eq!((state.code, state.copies), (Code::Changed, Some(2)));
+        reported.push(state.change);
+    }
+    listed_first.dedup();
+    assert_eq!(listed_first.len(), 4, "the log order should have changed");
+    reported.dedup();
+    assert_eq!(reported.len(), 1, "{reported:?}");
+}
+
+/// Either side of a divergent change may hold the edit, so there the one with
+/// work that is not pushed is reported, next to a backport too.
+#[tokio::test]
+async fn the_edited_side_of_a_divergent_change_is_reported() {
+    for edited_first in [true, false] {
+        let local = Local::new();
+        let config = local.config(BaseStrategy::LinearRebase, StackDisplay::None);
+        let gh = local.github(&config);
+        local.release_line(false);
+        local.stack(&["first"]);
+        local.diff(&gh, &config).await.expect("the push");
+        let change = local.id("@", "change_id.short()");
+        let before = run(
             "jj",
-            &["log", "-r", "@", "--no-graph", "-T", "description"],
+            &["op", "log", "-n1", "--no-graph", "-T", "id.short()"],
             &local.repo,
         );
-        message.replace("the summary", "another summary")
-    }]);
-    local.run_jj(&["log"]);
 
-    assert_eq!(local.codes(&gh, &config), [Code::Changed]);
-    assert_eq!(local.states_offline(&config)[&1].copies, Some(2));
+        let message = local.id("@", "description");
+        local.write("first", "one way");
+        local.run_jj(&["status"]);
+        let reworded = message.replace("the summary", "another summary");
+        local.run_jj(&["--at-op", &before, "describe", "-m", &reworded]);
+        local.run_jj(&["log"]);
+        let side = |is: &str| {
+            let reworded = "description(substring:\"another summary\")";
+            local.id(&format!("{} {is} {reworded}", titled("first")), "commit_id")
+        };
+
+        // jj lists the side touched last first.
+        if edited_first {
+            local.run_jj(&["edit", &side("~")]);
+            local.write("first", "one way or another");
+            local.run_jj(&["status"]);
+        } else {
+            let again = reworded.replace("another summary", "yet another summary");
+            local.run_jj(&["describe", "-r", &side("&"), "-m", &again]);
+        }
+        let edited = side("~");
+        let jj = local.jj();
+        let changes = jj.get_local_changes(&config).expect("the local changes");
+        assert_eq!(changes[0].oid.to_string() == edited, edited_first);
+
+        let check = |copies| {
+            let state = local.reported(&gh, &config);
+            assert_eq!((state.code, state.copies), (Code::Changed, Some(copies)));
+            assert_eq!(
+                (state.change, state.commit),
+                (change.clone(), edited.clone())
+            );
+        };
+        check(2);
+        local.backport(&side("&"));
+        check(3);
+    }
 }
 
 /// `jj spr diff` does not push past a fork, so amending below one leaves both

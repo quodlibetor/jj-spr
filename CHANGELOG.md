@@ -243,7 +243,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   chat message. The plain-text flavour that goes alongside spells the URLs
   out, since the escapes that draw a hyperlink on screen paste as rubbish.
 - `jj spr list` has a `Local` column saying whether the local change is what
-  its pull request has: the same, only rebased, changed, or in conflict.
+  its pull request has: the same, only rebased, changed, or in conflict. Where
+  several changes name one pull request, such as a change and its backport, the
+  one closest to what is pushed is reported.
 - `jj spr list --format json` prints the listing as one JSON object for a
   program to read, with the title and body `jj spr diff --update-message` would
   write.

@@ -325,10 +325,15 @@ base with its base branch, and the change's, from its parent.
   change renames, rebasing it takes an edit by hand and the change is `Changed`.
 - A change with no conflict of its own on top of one that has them is `?`: its
   parent has no files to take a diff from.
-- Where several local changes name one pull request, a divergent change or a
-  copy that kept the trailer, the one furthest from what is pushed is reported,
-  in the order `Conflict`, `Changed`, `?`, `Rebased`, `Same`, along with how
-  many there are.
+- Where several local changes name one pull request, as a backport made with
+  `jj duplicate` does until its trailer is taken out, the one closest to what is
+  pushed is reported, in the order `Same`, `Rebased`, `Changed`, `Conflict`, `?`.
+  Of two equally close, it is the one on what the pull request was pushed from,
+  then one further along the default branch, then one anywhere else.
+- The commits of a divergent change are one change. The one furthest from what
+  is pushed stands for it, in the order `Conflict`, `Changed`, `?`, `Rebased`,
+  `Same`, since either side may hold work that is not pushed.
+- `(2 copies)` after the state counts all of them.
 
 #### Listing without GitHub
 
@@ -420,8 +425,8 @@ A field with nothing to say is left out, and more may be added without
 - `local.title`, `local.body` - What `jj spr diff --update-message` would write
   to the pull request, without the stack section.
 - `local.reason` - Why the code is `unknown`.
-- `local.copies` - How many local changes name the pull request, where it is
-  more than one.
+- `local.copies` - How many local commits name the pull request, where it is
+  more than one. The other `local` fields are those of the one reported.
 
 To compare `local.body` with the body on GitHub, take the last complete section
 of each `generated_sections` pair out of the latter first. Under `spr.stackDisplay = section` it is the last thing in the
