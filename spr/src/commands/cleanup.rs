@@ -8,7 +8,7 @@
 use std::collections::HashSet;
 use std::process::Stdio;
 
-use crate::{error::Result, github::ClosedPullRequest, output::output, reopen};
+use crate::{error::Result, github::ClosedPullRequest, output::output, pull_links, reopen};
 
 #[derive(Debug, clap::Parser)]
 pub struct CleanupOptions {
@@ -108,9 +108,21 @@ pub async fn cleanup(
     }
 
     output("🧹", "Deleting orphan branches...")?;
+    delete_branches(jj, config, &orphan_branches).await?;
 
-    for branch in &orphan_branches {
-        let result = tokio::process::Command::new("git")
+    output("✨", "Cleanup complete.")?;
+    Ok(())
+}
+
+/// Delete branches no open pull request has, and forget whose they were.
+pub async fn delete_branches(
+    jj: &crate::jj::Jujutsu,
+    config: &crate::config::Config,
+    branches: &[&String],
+) -> Result<()> {
+    for branch in branches {
+        let result = jj
+            .git_command()
             .arg("push")
             .arg("--no-verify")
             .arg("--delete")
@@ -133,9 +145,10 @@ pub async fn cleanup(
                 )?;
             }
         }
+        // No open pull request has the branch, whether or not it is gone.
+        pull_links::remove_branch(&jj.git_repo, config, &config.new_github_branch(branch));
     }
 
-    output("✨", "Cleanup complete.")?;
     Ok(())
 }
 

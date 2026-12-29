@@ -115,8 +115,8 @@ pub fn has_legacy_labels(msg: &str) -> bool {
 /// This is what new bodies use. The `PR Stack:` label is still accepted on read
 /// for bodies written before it — so a summary line shaped like that label is
 /// still claimed by the section, which the markers do not change.
-const STACK_BEGIN: &str = "<!-- spr-stack -->";
-const STACK_END: &str = "<!-- /spr-stack -->";
+pub const STACK_BEGIN: &str = "<!-- spr-stack -->";
+pub const STACK_END: &str = "<!-- /spr-stack -->";
 
 /// Split the stack section out of a PR body, returning the rest of the body.
 ///

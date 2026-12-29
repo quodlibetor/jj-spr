@@ -1,13 +1,24 @@
 # What every format of the listing prints. The columns only the table has are
 # fetched separately; see pull_request_details.graphql.
-query SearchQuery($query: String!) {
-  search(query: $query, type: ISSUE, first: 100) {
+query SearchQuery($query: String!, $after: String) {
+  search(query: $query, type: ISSUE, first: 100, after: $after) {
+    pageInfo {
+      hasNextPage
+      endCursor
+    }
     nodes {
       __typename
       ... on PullRequest {
         number
         title
         url
+        # What the local change is compared with.
+        headRefOid
+        baseRefOid
+        baseRefName
+        # The branch to record, where it is not a fork's.
+        headRefName
+        isCrossRepository
         reviewDecision
         # The GitHub stack the pull request is in, if any, and where in it:
         # position 1 is the one nearest the base branch.

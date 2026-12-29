@@ -23,7 +23,7 @@ use crate::{
     },
     neighbourhood,
     output::output,
-    replay,
+    pull_links, replay,
     utils::{parse_name_list, remove_all_parens, run_command},
 };
 use git2::Oid;
@@ -342,6 +342,13 @@ pub async fn diff(
 
     let mut plans: Vec<Planned> = Vec::with_capacity(prepared_commits.len());
 
+    let from_forks: HashSet<u64> = pull_requests
+        .iter()
+        .flatten()
+        .filter(|pull_request| pull_request.is_cross_repository)
+        .map(|pull_request| pull_request.number)
+        .collect();
+
     report::phase(
         "🧮",
         &format!(
@@ -406,6 +413,20 @@ pub async fn diff(
             )
             .await,
         );
+    }
+
+    // Recorded however the run went: a pull request that has a number has its
+    // branch, whether or not this run got to change it.
+    if !opts.dry_run {
+        let heads: Vec<(u64, GitHubBranch)> = plans
+            .iter()
+            .filter_map(|plan| {
+                let number = plan.pushed.pull_request_number?;
+                Some((number, plan.pushed.branch.clone()))
+            })
+            .filter(|(number, _)| !from_forks.contains(number))
+            .collect();
+        pull_links::record(&jj.git_repo, config, &heads);
     }
 
     // The ordered pull requests of the run, which the registration needs and
@@ -2722,6 +2743,7 @@ mod tests {
                 "origin",
                 "main",
             ),
+            is_cross_repository: false,
             base_oid: git2::Oid::ZERO_SHA1,
             head_oid: git2::Oid::ZERO_SHA1,
             merge_commit: None,

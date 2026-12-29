@@ -242,8 +242,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   every copy path writes plain text — so this is what gets the links into a
   chat message. The plain-text flavour that goes alongside spells the URLs
   out, since the escapes that draw a hyperlink on screen paste as rubbish.
+- `jj spr list` has a `Local` column saying whether the local change is what
+  its pull request has: the same, only rebased, changed, or in conflict.
+- `jj spr list --format json` prints the listing as one JSON object for a
+  program to read, with the title and body `jj spr diff --update-message` would
+  write.
+- `jj spr list --local` lists the pull requests local changes name without
+  asking GitHub. It needs no token and does not snapshot the working copy. It
+  finds each pull request's branch through a ref under `refs/spr/`, which
+  `jj spr diff` and now `jj spr list` write. Run `jj spr list` once to record the
+  pull requests that are already open.
 
 ### Changed
+
+- `jj spr list` fails when GitHub answers its search with an error, instead of
+  printing an empty listing, and writes errors to stderr. It is no longer cut
+  short where there are more pull requests than fit in one answer.
 
 - `jj spr list` now lists pull requests in the order of the local changes,
   newest first, so a stack reads the way `jj log` prints it instead of in

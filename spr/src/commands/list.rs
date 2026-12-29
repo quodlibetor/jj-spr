@@ -6,7 +6,12 @@
  */
 
 use crate::error::{Error, Result, ResultExt};
+use crate::github::GitHubBranch;
+use crate::jj::PreparedCommit;
+use crate::local_state::{Code, LocalState, Pushed, local_states};
+use crate::message::{STACK_BEGIN, STACK_END};
 use crate::output::output;
+use crate::pull_links;
 use graphql_client::{GraphQLQuery, Response};
 use reqwest;
 use tabled::Table;
@@ -15,6 +20,7 @@ use tabled::settings::Style;
 
 #[allow(clippy::upper_case_acronyms)]
 type URI = String;
+type GitObjectID = String;
 #[derive(GraphQLQuery)]
 #[graphql(
     schema_path = "src/gql/schema.docs.graphql",
@@ -43,6 +49,29 @@ pub struct ListOptions {
     /// rather than the text of a terminal escape.
     #[clap(long)]
     copy: bool,
+
+    /// List only the pull requests local changes name, without asking GitHub
+    /// anything or needing a token, and without snapshotting the working copy.
+    /// What only GitHub knows is left out, including whether a pull request is
+    /// still open.
+    #[clap(long)]
+    local: bool,
+}
+
+impl ListOptions {
+    /// Whether the listing is to be made without GitHub.
+    pub fn is_local(&self) -> bool {
+        self.local
+    }
+
+    fn format(&self, jj: &crate::jj::Jujutsu) -> Result<ListFormat> {
+        match self.format {
+            Some(format) => Ok(format),
+            None => {
+                Ok(ListFormat::from_config(&jj.git_repo.config()?)?.unwrap_or(ListFormat::Table))
+            }
+        }
+    }
 }
 
 /// The shapes a listing can be printed in.
@@ -57,6 +86,10 @@ pub enum ListFormat {
     /// The same list, but with each title made a terminal hyperlink to its
     /// pull request instead of the URL being printed on its own line.
     SlackLinks,
+    /// One JSON object, for a program to read: the pull requests in the order
+    /// the table has them, each with where its local change stands and the
+    /// title and body that change would give it.
+    Json,
 }
 
 impl ListFormat {
@@ -79,23 +112,38 @@ pub async fn list(
     jj: &crate::jj::Jujutsu,
     config: &crate::config::Config,
 ) -> Result<()> {
-    let format = match opts.format {
-        Some(format) => format,
-        None => ListFormat::from_config(&jj.git_repo.config()?)?.unwrap_or(ListFormat::Table),
+    let github = GraphQl {
+        client: graphql_client,
+        endpoint: "https://api.github.com/graphql".to_string(),
     };
 
-    let variables = search_query::Variables {
-        query: format!(
-            "repo:{}/{} is:open is:pr author:@me archived:false",
-            config.owner, config.repo
-        ),
-    };
+    list_from(&github, opts, jj, config).await
+}
+
+/// Where GraphQL queries are sent, and what sends them: the token is in the
+/// client, so nothing but a test is to name another endpoint.
+pub struct GraphQl {
+    pub client: reqwest::Client,
+    pub endpoint: String,
+}
+
+/// [`list`], asking `github`.
+pub async fn list_from(
+    github: &GraphQl,
+    opts: ListOptions,
+    jj: &crate::jj::Jujutsu,
+    config: &crate::config::Config,
+) -> Result<()> {
+    let format = opts.format(jj)?;
 
     // GitHub returns the pull requests in an order of its own, which says
     // nothing about how they depend on one another. GitHub's stacks and the
     // local changes do know, so they decide the order the table is printed in.
+    let local_changes = jj
+        .get_local_changes(config)
+        .context("Reading the local changes".to_string())?;
     let local_stacks = jj
-        .get_local_pull_request_stacks(config)
+        .get_pull_request_stacks(&local_changes)
         .context("Reading the local change stacks".to_string())?;
 
     // The chat formats print none of the table's own columns, so they do not
@@ -103,29 +151,49 @@ pub async fn list(
     // changes' pull requests alongside the search rather than after it, and
     // afterwards only about the ones the search found that no local change
     // carries.
-    let table = format == ListFormat::Table;
-    let local_numbers: Vec<u64> = if table {
+    let every_column = matches!(format, ListFormat::Table | ListFormat::Json);
+    let local_numbers: Vec<u64> = if every_column {
         local_stacks.iter().flatten().copied().collect()
     } else {
         Vec::new()
     };
-    let (response_body, columns) = tokio::join!(
-        post::<SearchQuery>(&graphql_client, variables),
-        fetch_table_columns(&graphql_client, config, &local_numbers),
+    let (pull_requests, columns) = tokio::join!(
+        search(github, config),
+        fetch_table_columns(github, config, &local_numbers),
     );
-    let mut pull_requests = collect_pull_requests(response_body?);
+    let mut pull_requests = pull_requests?;
     let mut columns = columns?;
 
-    if table {
+    // GitHub is the one to say which branch a pull request has, so this is
+    // where `--local` learns of one opened elsewhere, or before branches were
+    // recorded.
+    let heads = head_branches(config, &pull_requests);
+    pull_links::remove_dangling(&jj.git_repo, config);
+    pull_links::remove_superseded(&jj.git_repo, config, &heads);
+    pull_links::record(
+        &jj.git_repo,
+        config,
+        &named_by_a_change(heads, &local_changes),
+    );
+
+    if every_column {
         let missing: Vec<u64> = pull_requests
             .iter()
             .map(|pull_request| pull_request.number)
             .filter(|number| !columns.contains_key(number))
             .collect();
-        columns.extend(fetch_table_columns(&graphql_client, config, &missing).await?);
+        columns.extend(fetch_table_columns(github, config, &missing).await?);
+
+        let pushed = pull_requests
+            .iter()
+            .filter_map(|pull_request| Some((pull_request.number, pull_request.pushed.clone()?)))
+            .collect();
+        let mut local = local_states(jj, config, &local_changes, Some(&pushed))
+            .context("Comparing the local changes with what is pushed".to_string())?;
 
         for pull_request in &mut pull_requests {
             pull_request.table_columns = columns.remove(&pull_request.number);
+            pull_request.local = local.remove(&pull_request.number);
         }
     }
 
@@ -137,16 +205,158 @@ pub async fn list(
     print_pr_info(pull_requests, &stacks, format, opts.copy).context("Printing PR info".to_string())
 }
 
+/// The head branch of each pull request that has it in this repository.
+fn head_branches(
+    config: &crate::config::Config,
+    pull_requests: &[PullRequest],
+) -> Vec<(u64, GitHubBranch)> {
+    pull_requests
+        .iter()
+        .filter_map(|pull_request| {
+            let branch = pull_request.head_branch.as_ref()?;
+            Some((pull_request.number, config.new_github_branch(branch)))
+        })
+        .collect()
+}
+
+/// The ones worth recording: `--local` asks about no others.
+fn named_by_a_change(
+    mut heads: Vec<(u64, GitHubBranch)>,
+    local_changes: &[PreparedCommit],
+) -> Vec<(u64, GitHubBranch)> {
+    heads.retain(|&(number, _)| {
+        local_changes
+            .iter()
+            .any(|change| change.pull_request_number == Some(number))
+    });
+
+    heads
+}
+
+/// List the pull requests the local changes name, asking GitHub nothing.
+///
+/// What only GitHub knows is left out. That includes whether a pull request is
+/// still open: one that was closed is listed for as long as a local change
+/// names it.
+pub fn list_local(
+    opts: &ListOptions,
+    jj: &crate::jj::Jujutsu,
+    config: &crate::config::Config,
+) -> Result<()> {
+    let format = opts.format(jj)?;
+    let changes = jj
+        .get_local_changes(config)
+        .context("Reading the local changes".to_string())?;
+    let stacks = jj
+        .get_pull_request_stacks(&changes)
+        .context("Reading the local change stacks".to_string())?;
+    let states = local_states(jj, config, &changes, None)
+        .context("Comparing the local changes with what is pushed".to_string())?;
+
+    let pull_requests = states
+        .into_iter()
+        .map(|(number, local)| PullRequest {
+            number,
+            review_status: None,
+            title: local
+                .title
+                .clone()
+                .unwrap_or_else(|| "(untitled)".to_string()),
+            url: config.pull_request_url(number),
+            stack_entry: None,
+            table_columns: None,
+            head_branch: None,
+            pushed: None,
+            local: Some(local),
+        })
+        .collect();
+
+    print_pr_info(pull_requests, &stacks, format, opts.copy).context("Printing PR info".to_string())
+}
+
+/// Every open pull request of ours in the repository.
+///
+/// An answer that is an error fails the listing rather than emptying it: to a
+/// reader, and to a program most of all, "nothing is open" is a fact.
+async fn search(github: &GraphQl, config: &crate::config::Config) -> Result<Vec<PullRequest>> {
+    let mut pull_requests = Vec::new();
+    let mut after = None;
+    loop {
+        let response = post::<SearchQuery>(
+            github,
+            search_query::Variables {
+                query: format!(
+                    "repo:{}/{} is:open is:pr author:@me archived:false",
+                    config.owner, config.repo
+                ),
+                after,
+            },
+        )
+        .await?;
+        check_search_is_whole(&response)?;
+
+        after = response
+            .data
+            .as_ref()
+            .map(|data| &data.search.page_info)
+            .filter(|page| page.has_next_page)
+            .and_then(|page| page.end_cursor.clone());
+        pull_requests.extend(collect_pull_requests(response));
+
+        if after.is_none() {
+            return Ok(pull_requests);
+        }
+    }
+}
+
+/// Fail where GitHub answered a search with an error, or with an error in place
+/// of some of the pull requests.
+fn check_search_is_whole(response: &Response<search_query::ResponseData>) -> Result<()> {
+    let errors: Vec<&str> = response
+        .errors
+        .iter()
+        .flatten()
+        .map(|error| error.message.as_str())
+        .collect();
+    let problem = match response.data.as_ref().map(|data| &data.search.nodes) {
+        None => "did not answer the search for pull requests",
+        Some(nodes)
+            if !errors.is_empty()
+                && nodes
+                    .as_ref()
+                    .is_none_or(|nodes| nodes.iter().any(Option::is_none)) =>
+        {
+            "left pull requests out of its answer to the search"
+        }
+        Some(_) => return Ok(()),
+    };
+
+    Err(Error::new(format!(
+        "GitHub {problem}: {}",
+        if errors.is_empty() {
+            "it gave no reason".to_string()
+        } else {
+            errors.join("; ")
+        }
+    )))
+}
+
 /// Send one GraphQL query.
 async fn post<Q: GraphQLQuery>(
-    graphql_client: &reqwest::Client,
+    github: &GraphQl,
     variables: Q::Variables,
 ) -> Result<Response<Q::ResponseData>> {
-    let response = graphql_client
-        .post("https://api.github.com/graphql")
+    let response = github
+        .client
+        .post(&github.endpoint)
         .json(&Q::build_query(variables))
         .send()
         .await?;
+    // The body of this one is no GraphQL answer, so it would read as one that
+    // gives no reason.
+    if response.status() == reqwest::StatusCode::UNAUTHORIZED {
+        return Err(Error::new("GitHub rejected the auth token".to_string()));
+    }
 
     Ok(response.json().await?)
 }
@@ -155,7 +365,7 @@ async fn post<Q: GraphQLQuery>(
 /// `numbers`, asked for one pull request per request with the requests sent
 /// together. A number GitHub has no pull request for is left out.
 async fn fetch_table_columns(
-    graphql_client: &reqwest::Client,
+    github: &GraphQl,
     config: &crate::config::Config,
     numbers: &[u64],
 ) -> Result<std::collections::HashMap<u64, TableColumns>> {
@@ -165,10 +375,7 @@ async fn fetch_table_columns(
             name: config.repo.clone(),
             number: number as i64,
         };
-        Ok::<_, Error>((
-            number,
-            post::<PullRequestDetails>(graphql_client, variables).await?,
-        ))
+        Ok::<_, Error>((number, post::<PullRequestDetails>(github, variables).await?))
     }))
     .await?;
 
@@ -179,8 +386,8 @@ async fn fetch_table_columns(
             Some((
                 number,
                 TableColumns {
-                    merge_status: merge_status(&details).label().to_string(),
-                    comment_status: comment_status(&details).icon().to_string(),
+                    merge_status: merge_status(&details),
+                    comment_status: comment_status(&details),
                 },
             ))
         })
@@ -218,6 +425,8 @@ fn github_stacks(pull_requests: &[PullRequest]) -> Vec<Vec<u64>> {
 struct Row {
     #[tabled(rename = "Stack")]
     stack: String,
+    #[tabled(rename = "Local")]
+    local: String,
     #[tabled(rename = "Merge")]
     merge_status: String,
     #[tabled(rename = "Reviews")]
@@ -233,7 +442,8 @@ struct Row {
 /// The variants are ordered by how much they have to say: the first one that
 /// applies is the one worth reporting, since a PR whose branches conflict is
 /// not waiting on its tests.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
 enum MergeStatus {
     /// Marked as a draft, so it is not offered for merging at all.
     Draft,
@@ -405,6 +615,18 @@ impl ReviewStatus {
         }
     }
 
+    /// How the status reads to a program. A verdict this build does not know
+    /// is passed on as GitHub spells it.
+    fn code(&self) -> &str {
+        match self {
+            ReviewStatus::Accepted => "accepted",
+            ReviewStatus::ChangesRequested => "changes_requested",
+            ReviewStatus::Commented => "commented",
+            ReviewStatus::Pending => "pending",
+            ReviewStatus::Other(decision) => decision,
+        }
+    }
+
     /// The one word the legend gives the emoji, so a reader who has not seen
     /// the listing before can tell what each one means.
     fn word(&self) -> &'static str {
@@ -419,6 +641,8 @@ impl ReviewStatus {
 }
 
 /// Who the conversation on a PR is waiting on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
 enum CommentStatus {
     /// A reviewer had the last word, so the PR is waiting on us.
     AwaitingReply,
@@ -510,19 +734,27 @@ fn comment_status(
 /// the local changes it belongs.
 struct PullRequest {
     number: u64,
-    review_status: ReviewStatus,
+    /// `None` where GitHub was not asked.
+    review_status: Option<ReviewStatus>,
     title: String,
     url: String,
     stack_entry: Option<StackEntry>,
     /// Fetched only for the table, and missing where GitHub did not answer
     /// for this pull request.
     table_columns: Option<TableColumns>,
+    /// The head branch, unless GitHub was not asked or it is in a fork.
+    head_branch: Option<String>,
+    /// The branches GitHub has for it, to compare the local change with.
+    pushed: Option<Pushed>,
+    /// Where the local change stands, for the formats that say, and `None`
+    /// where no local change names the pull request.
+    local: Option<LocalState>,
 }
 
 /// The columns only the table prints.
 struct TableColumns {
-    merge_status: String,
-    comment_status: String,
+    merge_status: MergeStatus,
+    comment_status: CommentStatus,
 }
 
 /// Where a pull request sits in a GitHub stack.
@@ -550,18 +782,22 @@ fn print_pr_info(
 ) -> Result<()> {
     let groups = group_by_stack(pull_requests, stacks);
 
-    if groups.is_empty() {
+    // A program is owed an object whether or not there is anything in it.
+    if groups.is_empty() && format != ListFormat::Json {
         return Ok(());
     }
 
     // The clipboard flavours are built before the listing is consumed, since
     // building either one takes the pull requests.
-    let clipboard = copy.then(|| clipboard_flavours(&groups, format));
+    let clipboard = copy
+        .then(|| clipboard_flavours(&groups, format))
+        .transpose()?;
 
     let text = match format {
         ListFormat::Table => build_table(&groups),
         ListFormat::Slack => build_list(&groups, Link::OwnLine),
         ListFormat::SlackLinks => build_list(&groups, Link::OnTheTitle),
+        ListFormat::Json => build_json(&groups)?,
     };
 
     let term = console::Term::stdout();
@@ -569,7 +805,11 @@ fn print_pr_info(
 
     if let Some(flavours) = clipboard {
         put_on_clipboard(flavours).context("Copying the listing to the clipboard".to_string())?;
-        output("📋", "Copied to the clipboard")?;
+        if format == ListFormat::Json {
+            eprintln!("Copied to the clipboard");
+        } else {
+            output("📋", "Copied to the clipboard")?;
+        }
     }
 
     Ok(())
@@ -592,8 +832,12 @@ struct Flavours {
 /// they fall back to. That plain text is the spelled-out form for both, since
 /// the terminal escapes that make a hyperlink on screen paste as rubbish
 /// everywhere else.
-fn clipboard_flavours(groups: &[Group], format: ListFormat) -> Flavours {
-    match format {
+fn clipboard_flavours(groups: &[Group], format: ListFormat) -> Result<Flavours> {
+    Ok(match format {
+        ListFormat::Json => Flavours {
+            text: build_json(groups)?,
+            html: None,
+        },
         ListFormat::Table => Flavours {
             text: build_table(groups),
             html: None,
@@ -602,7 +846,7 @@ fn clipboard_flavours(groups: &[Group], format: ListFormat) -> Flavours {
             text: build_list(groups, Link::OwnLine),
             html: Some(build_html_list(groups)),
         },
-    }
+    })
 }
 
 fn put_on_clipboard(flavours: Flavours) -> Result<()> {
@@ -634,7 +878,16 @@ fn collect_pull_requests(response_body: Response<search_query::ResponseData>) ->
             _ => continue,
         };
 
-        let review_status = review_status(&pr);
+        let review_status = Some(review_status(&pr));
+        let pushed = git2::Oid::from_str(&pr.head_ref_oid)
+            .and_then(|head_oid| {
+                Ok(Pushed {
+                    head_oid,
+                    base_oid: git2::Oid::from_str(&pr.base_ref_oid)?,
+                    base_branch: pr.base_ref_name.clone(),
+                })
+            })
+            .ok();
 
         pull_requests.push(PullRequest {
             number: pr.number as u64,
@@ -648,6 +901,9 @@ fn collect_pull_requests(response_body: Response<search_query::ResponseData>) ->
                 })
             }),
             table_columns: None,
+            head_branch: (!pr.is_cross_repository).then_some(pr.head_ref_name),
+            pushed,
+            local: None,
         });
     }
 
@@ -705,6 +961,10 @@ fn build_table(groups: &[Group]) -> String {
     // group: a listing that is one stack from top to bottom already reads in
     // order without it.
     let stack_column_earns_its_place = groups.len() > 1;
+    let from_github = groups
+        .iter()
+        .flat_map(|group| &group.pull_requests)
+        .any(|pull_request| pull_request.review_status.is_some());
 
     groups
         .iter()
@@ -716,15 +976,22 @@ fn build_table(groups: &[Group]) -> String {
                 .enumerate()
                 .map(|(position, pull_request)| Row {
                     stack: stack_marker(group.is_stack, position, last),
-                    merge_status: pull_request.table_columns.as_ref().map_or_else(
-                        || MergeStatus::Unknown.label().to_string(),
-                        |columns| columns.merge_status.clone(),
-                    ),
-                    review_status: pull_request.review_status.label(),
+                    local: local_label(pull_request.local.as_ref()),
+                    merge_status: pull_request
+                        .table_columns
+                        .as_ref()
+                        .map_or(MergeStatus::Unknown, |columns| columns.merge_status)
+                        .label()
+                        .to_string(),
+                    review_status: pull_request
+                        .review_status
+                        .as_ref()
+                        .map_or_else(String::new, ReviewStatus::label),
                     comment_status: pull_request
                         .table_columns
                         .as_ref()
-                        .map_or_else(String::new, |columns| columns.comment_status.clone()),
+                        .map_or("", |columns| columns.comment_status.icon())
+                        .to_string(),
                     description: format!(
                         "{}\n{}",
                         console::style(&pull_request.title).bold(),
@@ -733,6 +1000,13 @@ fn build_table(groups: &[Group]) -> String {
                 });
 
             let mut builder = Table::builder(rows);
+            // Merge, Reviews and Comments, last first so that taking one out
+            // does not renumber the next.
+            if !from_github {
+                for column in [4, 3, 2] {
+                    builder.remove_column(column);
+                }
+            }
             if !stack_column_earns_its_place {
                 builder.remove_column(0);
             }
@@ -744,6 +1018,113 @@ fn build_table(groups: &[Group]) -> String {
         })
         .collect::<Vec<_>>()
         .join("\n\n")
+}
+
+/// How the state of a pull request's local change reads in the table.
+fn local_label(local: Option<&LocalState>) -> String {
+    let Some(local) = local else {
+        return console::style("—").dim().to_string();
+    };
+    let label = match local.code {
+        Code::Same => console::style("Same").green(),
+        Code::Rebased => console::style("Rebased"),
+        Code::Changed => console::style("Changed").yellow(),
+        Code::Conflict => console::style("Conflict").red(),
+        Code::Unknown => console::style("?").dim(),
+    };
+
+    match local.copies {
+        Some(copies) => format!("{label} ({copies} copies)"),
+        None => label.to_string(),
+    }
+}
+
+/// The version of the object [`build_json`] writes. It goes up when a field
+/// changes meaning or goes away, not when one is added.
+const JSON_VERSION: u32 = 1;
+
+#[derive(serde::Serialize)]
+struct JsonListing<'a> {
+    version: u32,
+    /// The lines before and after each section jj-spr adds to a pull request's
+    /// body, for a reader comparing the body with the local one. Given whatever
+    /// `spr.stackDisplay` says, since a body may have been written under
+    /// another setting.
+    generated_sections: [[&'static str; 2]; 1],
+    pull_requests: Vec<JsonPullRequest<'a>>,
+}
+
+/// A pull request as a program reads it. A field there is nothing to say in is
+/// left out.
+#[derive(serde::Serialize)]
+struct JsonPullRequest<'a> {
+    url: &'a str,
+    number: u64,
+    /// The title on GitHub. The local change's own is in `local`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    title: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    stack: Option<JsonStack>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    merge: Option<MergeStatus>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reviews: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    comments: Option<CommentStatus>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    local: Option<&'a LocalState>,
+}
+
+/// Where a pull request is among the ones listed from the same stack.
+#[derive(serde::Serialize)]
+struct JsonStack {
+    /// Shared by the pull requests of one stack, and good for this listing
+    /// only.
+    id: usize,
+    /// 1 is the pull request nearest the default branch.
+    position: usize,
+    size: usize,
+}
+
+/// Build the listing as one line of JSON.
+fn build_json(groups: &[Group]) -> Result<String> {
+    let pull_requests = groups
+        .iter()
+        .enumerate()
+        .flat_map(|(index, group)| {
+            let size = group.pull_requests.len();
+            group
+                .pull_requests
+                .iter()
+                .enumerate()
+                .map(move |(from_top, pull_request)| {
+                    let columns = pull_request.table_columns.as_ref();
+                    JsonPullRequest {
+                        url: &pull_request.url,
+                        number: pull_request.number,
+                        title: pull_request
+                            .review_status
+                            .is_some()
+                            .then_some(&pull_request.title[..]),
+                        stack: (size > 1).then_some(JsonStack {
+                            id: index + 1,
+                            position: size - from_top,
+                            size,
+                        }),
+                        merge: columns.map(|columns| columns.merge_status),
+                        reviews: pull_request.review_status.as_ref().map(ReviewStatus::code),
+                        comments: columns.map(|columns| columns.comment_status),
+                        local: pull_request.local.as_ref(),
+                    }
+                })
+        })
+        .collect();
+
+    Ok(serde_json::to_string(&JsonListing {
+        version: JSON_VERSION,
+        generated_sections: [[STACK_BEGIN, STACK_END]],
+        pull_requests,
+    })?)
 }
 
 /// Where the URL of a pull request goes in a chat listing.
@@ -768,7 +1149,10 @@ enum Link {
 /// no merge or comment status, because what a reviewer needs from the message
 /// is which pull requests are still waiting on them.
 fn build_list(groups: &[Group], link: Link) -> String {
-    std::iter::once(legend(groups))
+    // Without GitHub there are no emoji to explain.
+    Some(legend(groups))
+        .filter(|legend| !legend.is_empty())
+        .into_iter()
         .chain(groups.iter().map(|group| {
             group
                 .pull_requests
@@ -788,15 +1172,18 @@ fn build_list(groups: &[Group], link: Link) -> String {
 /// line break between them, as the plain text keeps them apart with a blank
 /// line.
 fn build_html_list(groups: &[Group]) -> String {
-    std::iter::once(format!("<p>{}</p>", escape_html(&legend(groups))))
+    Some(legend(groups))
+        .filter(|legend| !legend.is_empty())
+        .map(|legend| format!("<p>{}</p>", escape_html(&legend)))
+        .into_iter()
         .chain(groups.iter().map(|group| {
             let items: String = group
                 .pull_requests
                 .iter()
                 .map(|pull_request| {
                     format!(
-                        "<li>{} <a href=\"{}\">{}</a></li>",
-                        pull_request.review_status.emoji(),
+                        "<li>{}<a href=\"{}\">{}</a></li>",
+                        emoji_prefix(pull_request),
                         escape_html(&pull_request.url),
                         escape_html(&pull_request.title),
                     )
@@ -822,7 +1209,8 @@ fn legend(groups: &[Group]) -> String {
         groups
             .iter()
             .flat_map(|group| &group.pull_requests)
-            .any(|pull_request| pull_request.review_status.emoji() == status.emoji())
+            .filter_map(|pull_request| pull_request.review_status.as_ref())
+            .any(|used| used.emoji() == status.emoji())
     };
 
     statuses
@@ -843,14 +1231,23 @@ fn escape_html(text: &str) -> String {
         .replace('"', "&quot;")
 }
 
+/// The emoji for where a pull request's review stands and the space after it,
+/// or nothing where GitHub was not asked.
+fn emoji_prefix(pull_request: &PullRequest) -> String {
+    pull_request
+        .review_status
+        .as_ref()
+        .map_or_else(String::new, |status| format!("{} ", status.emoji()))
+}
+
 fn bullet(pull_request: &PullRequest, link: Link) -> String {
-    let emoji = pull_request.review_status.emoji();
+    let emoji = emoji_prefix(pull_request);
     let title = &pull_request.title;
     let url = &pull_request.url;
 
     match link {
-        Link::OwnLine => format!("- {emoji} {title}\n  {url}"),
-        Link::OnTheTitle => format!("- {emoji} {}", hyperlink(url, title)),
+        Link::OwnLine => format!("- {emoji}{title}\n  {url}"),
+        Link::OnTheTitle => format!("- {emoji}{}", hyperlink(url, title)),
     }
 }
 
@@ -891,15 +1288,90 @@ mod tests {
     /// GraphQL API returns.
     fn response(pr_fields: &str) -> Response<search_query::ResponseData> {
         let json = format!(
-            r#"{{"data":{{"search":{{"nodes":[{{
+            r#"{{"data":{{"search":{{"pageInfo":{{"hasNextPage":false,"endCursor":null}},
+                 "nodes":[{{
                  "__typename":"PullRequest",
                  "number":1,
                  "title":"a title",
                  "url":"https://github.com/o/r/pull/1",
+                 "headRefOid":"1111111111111111111111111111111111111111",
+                 "baseRefOid":"2222222222222222222222222222222222222222",
+                 "baseRefName":"main",
+                 "headRefName":"spr/test/a-title",
+                 "isCrossRepository":false,
                  {pr_fields}
                }}]}}}}}}"#
         );
         serde_json::from_str(&json).expect("test payload should match the query's response shape")
+    }
+
+    /// An error beside the data leaves holes where the pull requests it is about
+    /// would have been, and a listing without them would pass for a whole one.
+    #[test]
+    fn a_search_answered_in_part_is_not_a_listing() {
+        let check = |nodes: &str, errors: &str| {
+            let json = format!(
+                r#"{{"data":{{"search":{{"pageInfo":{{"hasNextPage":false,"endCursor":null}},
+                     "nodes":{nodes}}}}},"errors":{errors}}}"#
+            );
+            check_search_is_whole(&serde_json::from_str(&json).expect("a search response"))
+        };
+        let error = r#"[{"message":"Resource protected"}]"#;
+
+        assert!(check("[]", "null").is_ok());
+        for nodes in ["[null]", "null"] {
+            let messages = check(nodes, error).unwrap_err().messages().join("; ");
+            assert!(messages.contains("Resource protected"), "{messages}");
+        }
+    }
+
+    /// Only what GitHub named as this repository's own, and only what somebody
+    /// has a local change for.
+    #[test]
+    fn the_branches_recorded_are_those_of_local_changes_and_not_of_forks() {
+        let config = crate::config::Config::new(
+            "o".into(),
+            "r".into(),
+            "origin".into(),
+            "main".into(),
+            "spr/test/".into(),
+            false,
+        );
+        let change = |number| PreparedCommit {
+            oid: git2::Oid::ZERO_SHA1,
+            short_id: String::new(),
+            parent_oid: git2::Oid::ZERO_SHA1,
+            message: Default::default(),
+            pull_request_number: number,
+            message_changed: false,
+        };
+        let recorded = |response: Response<search_query::ResponseData>, changes: &[_]| {
+            let heads = head_branches(&config, &collect_pull_requests(response));
+            named_by_a_change(heads, changes)
+                .into_iter()
+                .map(|(number, head)| (number, head.local().to_string()))
+                .collect::<Vec<_>>()
+        };
+        let ours = || response(r#""reviewDecision":null,"reviews":null,"stackEntry":null"#);
+
+        let mine = [change(None), change(Some(1))];
+        let branch = "refs/remotes/origin/spr/test/a-title".to_string();
+        assert_eq!(recorded(ours(), &mine), [(1, branch)]);
+        assert!(recorded(ours(), &[change(None), change(Some(2))]).is_empty());
+
+        let mut forked = ours();
+        for node in forked
+            .data
+            .iter_mut()
+            .flat_map(|data| &mut data.search.nodes)
+        {
+            for node in node.iter_mut().flatten() {
+                if let search_query::SearchQuerySearchNodes::PullRequest(pr) = node {
+                    pr.is_cross_repository = true;
+                }
+            }
+        }
+        assert!(recorded(forked, &mine).is_empty());
     }
 
     /// The table's own columns for one pull request, from a payload built the
@@ -1128,7 +1600,12 @@ mod tests {
         );
         let pull_requests = collect_pull_requests(response(&fields));
         assert_eq!(pull_requests.len(), 1, "expected exactly one pull request");
-        pull_requests.into_iter().next().unwrap().review_status
+        pull_requests
+            .into_iter()
+            .next()
+            .unwrap()
+            .review_status
+            .unwrap()
     }
 
     /// The Reviews cell, stripped of styling so tests assert on wording.
@@ -1300,14 +1777,17 @@ mod tests {
     fn pull_request(number: u64) -> PullRequest {
         PullRequest {
             number,
-            review_status: ReviewStatus::Pending,
+            review_status: Some(ReviewStatus::Pending),
             title: format!("pull request {number}"),
             url: format!("https://github.com/o/r/pull/{number}"),
             stack_entry: None,
             table_columns: Some(TableColumns {
-                merge_status: MergeStatus::Passing.label().to_string(),
-                comment_status: CommentStatus::Quiet.icon().to_string(),
+                merge_status: MergeStatus::Passing,
+                comment_status: CommentStatus::Quiet,
             }),
+            head_branch: None,
+            pushed: None,
+            local: None,
         }
     }
 
@@ -1564,15 +2044,15 @@ mod tests {
         let groups = vec![Group {
             pull_requests: vec![
                 PullRequest {
-                    review_status: ReviewStatus::Pending,
+                    review_status: Some(ReviewStatus::Pending),
                     ..pull_request(2)
                 },
                 PullRequest {
-                    review_status: ReviewStatus::Accepted,
+                    review_status: Some(ReviewStatus::Accepted),
                     ..pull_request(1)
                 },
                 PullRequest {
-                    review_status: ReviewStatus::Pending,
+                    review_status: Some(ReviewStatus::Pending),
                     ..pull_request(3)
                 },
             ],
@@ -1612,7 +2092,7 @@ mod tests {
         let groups = group_by_stack(vec![pull_request(1)], &[vec![1]]);
 
         for format in [ListFormat::Slack, ListFormat::SlackLinks] {
-            let flavours = clipboard_flavours(&groups, format);
+            let flavours = clipboard_flavours(&groups, format).unwrap();
             assert!(
                 !flavours.text.contains('\u{1b}'),
                 "{format:?} put escapes on the clipboard: {:?}",
@@ -1631,8 +2111,169 @@ mod tests {
     #[test]
     fn copying_a_table_copies_the_table() {
         let groups = group_by_stack(vec![pull_request(1)], &[vec![1]]);
-        let flavours = clipboard_flavours(&groups, ListFormat::Table);
+        let flavours = clipboard_flavours(&groups, ListFormat::Table).unwrap();
         assert_eq!(flavours.text, build_table(&groups));
         assert_eq!(flavours.html, None);
+    }
+
+    fn local_state(code: Code) -> LocalState {
+        LocalState {
+            code,
+            pushed_head: Some("1".repeat(40)),
+            commit: "2".repeat(40),
+            change: "npsmskrwzryo".to_string(),
+            title: Some("a local title".to_string()),
+            body: "a local body".to_string(),
+            reason: None,
+            copies: None,
+        }
+    }
+
+    /// A pull request as `--local` knows one.
+    fn local_pull_request(number: u64, code: Code) -> PullRequest {
+        PullRequest {
+            review_status: None,
+            table_columns: None,
+            local: Some(local_state(code)),
+            ..pull_request(number)
+        }
+    }
+
+    fn json(groups: &[Group]) -> serde_json::Value {
+        serde_json::from_str(&build_json(groups).unwrap()).unwrap()
+    }
+
+    #[test]
+    fn the_json_listing_has_every_field_a_program_may_read() {
+        let groups = group_by_stack(
+            vec![
+                PullRequest {
+                    local: Some(local_state(Code::Changed)),
+                    ..pull_request(2)
+                },
+                pull_request(1),
+                pull_request(3),
+            ],
+            &[vec![2, 1]],
+        );
+
+        assert_eq!(
+            json(&groups),
+            serde_json::json!({
+                "version": 1,
+                "generated_sections": [["<!-- spr-stack -->", "<!-- /spr-stack -->"]],
+                "pull_requests": [
+                    {
+                        "url": "https://github.com/o/r/pull/2",
+                        "number": 2,
+                        "title": "pull request 2",
+                        "stack": {"id": 1, "position": 2, "size": 2},
+                        "merge": "passing",
+                        "reviews": "pending",
+                        "comments": "quiet",
+                        "local": {
+                            "code": "changed",
+                            "pushed_head": "1111111111111111111111111111111111111111",
+                            "commit": "2222222222222222222222222222222222222222",
+                            "change": "npsmskrwzryo",
+                            "title": "a local title",
+                            "body": "a local body",
+                        },
+                    },
+                    {
+                        "url": "https://github.com/o/r/pull/1",
+                        "number": 1,
+                        "title": "pull request 1",
+                        "stack": {"id": 1, "position": 1, "size": 2},
+                        "merge": "passing",
+                        "reviews": "pending",
+                        "comments": "quiet",
+                    },
+                    {
+                        "url": "https://github.com/o/r/pull/3",
+                        "number": 3,
+                        "title": "pull request 3",
+                        "merge": "passing",
+                        "reviews": "pending",
+                        "comments": "quiet",
+                    },
+                ],
+            })
+        );
+    }
+
+    #[test]
+    fn an_empty_json_listing_is_still_an_object() {
+        assert_eq!(
+            json(&[]),
+            serde_json::json!({
+                "version": 1,
+                "generated_sections": [["<!-- spr-stack -->", "<!-- /spr-stack -->"]],
+                "pull_requests": [],
+            })
+        );
+    }
+
+    #[test]
+    fn every_code_is_spelled_the_way_a_program_expects() {
+        for (code, spelling) in [
+            (Code::Same, "same"),
+            (Code::Rebased, "rebased"),
+            (Code::Changed, "changed"),
+            (Code::Conflict, "conflict"),
+            (Code::Unknown, "unknown"),
+        ] {
+            assert_eq!(serde_json::to_value(code).unwrap(), spelling);
+        }
+    }
+
+    #[test]
+    fn the_table_says_where_the_local_change_stands() {
+        let groups = group_by_stack(
+            vec![
+                PullRequest {
+                    local: Some(LocalState {
+                        copies: Some(2),
+                        ..local_state(Code::Changed)
+                    }),
+                    ..pull_request(2)
+                },
+                pull_request(1),
+            ],
+            &[],
+        );
+        let table = console::strip_ansi_codes(&build_table(&groups)).into_owned();
+        assert!(table.contains("Local"), "got:\n{table}");
+        assert!(table.contains("Changed (2 copies)"), "got:\n{table}");
+        assert!(table.contains("Merge"), "got:\n{table}");
+    }
+
+    /// What GitHub was not asked is left out, not shown as a guess.
+    #[test]
+    fn a_listing_without_github_leaves_out_what_only_github_knows() {
+        let groups = group_by_stack(vec![local_pull_request(1, Code::Same)], &[vec![1]]);
+
+        let table = console::strip_ansi_codes(&build_table(&groups)).into_owned();
+        assert!(table.contains("Local") && table.contains("Same"));
+        for column in ["Merge", "Reviews", "Comments"] {
+            assert!(!table.contains(column), "got:\n{table}");
+        }
+
+        assert_eq!(
+            build_list(&groups, Link::OwnLine),
+            "- pull request 1\n  https://github.com/o/r/pull/1"
+        );
+        assert_eq!(
+            build_html_list(&groups),
+            "<ul><li><a href=\"https://github.com/o/r/pull/1\">pull request 1</a></li></ul>"
+        );
+
+        let listing = json(&groups);
+        let fields: Vec<&String> = listing["pull_requests"][0]
+            .as_object()
+            .unwrap()
+            .keys()
+            .collect();
+        assert_eq!(fields, ["local", "number", "url"]);
     }
 }

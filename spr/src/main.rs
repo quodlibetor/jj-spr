@@ -83,9 +83,7 @@ pub enum OptionsError {
     InvalidRepository(String),
 }
 
-pub async fn spr() -> Result<()> {
-    let cli = Cli::parse();
-
+pub async fn spr(cli: Cli) -> Result<()> {
     if let Commands::Init = cli.command {
         return commands::init::init().await;
     }
@@ -94,6 +92,10 @@ pub async fn spr() -> Result<()> {
     let current_dir = std::env::current_dir()?;
     let jj = jj_spr::jj::Jujutsu::new(current_dir)
         .context("could not initialize Jujutsu backend".to_owned())?;
+    let jj = match &cli.command {
+        Commands::List(opts) if opts.is_local() => jj.ignoring_working_copy(),
+        _ => jj,
+    };
 
     let git_config = jj.git_repo.config()?;
 
@@ -103,7 +105,12 @@ pub async fn spr() -> Result<()> {
         None => {
             // Try jj config first
             if let Ok(output) = std::process::Command::new("jj")
-                .args(["config", "get", "spr.githubRepository"])
+                .args([
+                    "--ignore-working-copy",
+                    "config",
+                    "get",
+                    "spr.githubRepository",
+                ])
                 .output()
             {
                 if output.status.success() {
@@ -173,6 +180,13 @@ pub async fn spr() -> Result<()> {
         return commands::format::format(opts, &jj, &config).await;
     }
 
+    // Before the token is looked for, because this needs none.
+    if let Commands::List(opts) = &cli.command
+        && opts.is_local()
+    {
+        return commands::list::list_local(opts, &jj, &config);
+    }
+
     let github_auth_token = match cli.github_auth_token {
         Some(v) => v,
         None => get_auth_token(&git_config)
@@ -224,9 +238,18 @@ pub async fn spr() -> Result<()> {
 
 #[tokio::main]
 async fn main() -> Result<()> {
-    if let Err(error) = spr().await {
+    let cli = Cli::parse();
+    // What `list` prints may be read by a program, which must not find an error
+    // in it.
+    let errors_to_stderr = matches!(cli.command, Commands::List(_));
+
+    if let Err(error) = spr(cli).await {
         for message in error.messages() {
-            output("🛑", message)?;
+            if errors_to_stderr {
+                eprintln!("error: {message}");
+            } else {
+                output("🛑", message)?;
+            }
         }
         std::process::exit(1);
     }

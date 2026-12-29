@@ -21,6 +21,7 @@ use crate::{
         left_unstacked_by_a_land,
     },
     output::{output, write_commit_title},
+    pull_links,
     stacked::{
         base_branch_is_ours, may_delete_base_branch, retarget_stacked_pull_requests,
         spawn_branch_deletion, spawn_head_branch_deletion,
@@ -630,6 +631,7 @@ async fn clean_up_after_merging(
     // automatically, in which case it's gone already and this command fails.
     if let Some(mut proc) = remove_old_branch_child_process {
         proc.wait().await?;
+        pull_links::remove(&jj.git_repo, config, pull_request.number);
     }
     if let Some(mut proc) = remove_old_base_branch_child_process {
         proc.wait().await?;
@@ -1079,8 +1081,9 @@ async fn land_through_the_stack_merge(
     // Ignored for the same reason the other branch deletions are: GitHub may be
     // configured to delete a merged Pull Request's branch itself, in which case
     // it is already gone and the push fails.
-    for mut deletion in deletions {
+    for (mut deletion, pull_request) in deletions.into_iter().zip(&pull_requests) {
         deletion.wait().await?;
+        pull_links::remove(&jj.git_repo, config, pull_request.number);
     }
 
     Ok(())

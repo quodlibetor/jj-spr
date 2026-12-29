@@ -128,6 +128,8 @@ jj rebase -r @ -d main@origin
   - Requires manual rebase after landing (see docs)
 
 - **`jj spr list`** - List open pull requests and their status
+  - Says whether each local change matches what is pushed
+  - `--local` lists without asking GitHub, `--format json` prints for a program
 
 - **`jj spr close`** - Close a pull request
 

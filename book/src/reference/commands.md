@@ -235,13 +235,16 @@ jj spr list [OPTIONS]
 
 **Options:**
 - `--format <FORMAT>` - How to print the listing: `table` (the default),
-  `slack`, or `slack-links`. Taken from the `spr.listFormat` setting when the
+  `slack`, `slack-links`, or `json`. Taken from the `spr.listFormat` setting when the
   flag is not given.
 - `--copy` - Also put the listing on the clipboard, as rich text where the
   format has links to carry.
+- `--local` - List only the pull requests local changes name, without asking
+  GitHub. See below.
 
 **Output includes:**
 - Title and URL
+- Whether the local change is what is pushed. See below.
 - Review status (approved, changes requested, etc.)
 - CI status
 - Whether the conversation is waiting on your reply. Reacting to a comment
@@ -294,6 +297,147 @@ a hyperlink on screen paste as rubbish anywhere else.
 SSH. On X11 and Wayland the clipboard belongs to the process that set it, so
 what is copied outlives `jj spr list` only where a clipboard manager is
 running — most desktops run one.
+
+#### Where the local change stands
+
+The `Local` column compares each pull request with the local change that names
+it in its `Pull-Request` trailer. The commits jj-spr pushes are not the local
+ones, so it is the diffs that are compared: the pull request's, from its merge
+base with its base branch, and the change's, from its parent.
+
+| Table      | JSON       | Meaning |
+|------------|------------|---------|
+| `Same`     | `same`     | The diff and its base are what is pushed. |
+| `Rebased`  | `rebased`  | The same diff on another base: a newer trunk, or a change below that was amended. |
+| `Changed`  | `changed`  | The diffs differ. Which one is newer is not worked out. |
+| `Conflict` | `conflict` | The local change has conflicts, whatever is pushed. |
+| `?`        | `unknown`  | There is a local change, but it could not be compared. In JSON, `reason` says why. |
+| `—`        | no `local` | No local change names the pull request. |
+
+- Only the diff counts. A change whose description alone was edited is `Same`.
+- What is pushed is read from the local repository. A pull request somebody
+  else pushed to is `?` until `jj git fetch` brings the commit in.
+- A change with the `Cherry-Pick` trailer is compared as it would be pushed,
+  carried onto the default branch.
+- A change is not `Changed` for having less in it because the rest has landed.
+  Content moved between two changes of a stack makes both `Changed`.
+- A rename is a file removed and a file added. Where the base edited the file a
+  change renames, rebasing it takes an edit by hand and the change is `Changed`.
+- A change with no conflict of its own on top of one that has them is `?`: its
+  parent has no files to take a diff from.
+- Where several local changes name one pull request, a divergent change or a
+  copy that kept the trailer, the one furthest from what is pushed is reported,
+  in the order `Conflict`, `Changed`, `?`, `Rebased`, `Same`, along with how
+  many there are.
+
+#### Listing without GitHub
+
+`--local` works from the repository alone. It needs no network and no token,
+and it only reads: it takes no snapshot and adds nothing to the operation log,
+so edits made since the last `jj` command are not seen. Where `jj` commands that
+ran at the same time have forked the operation log, it prints an error and exits
+with a nonzero status until the next `jj` command joins the fork. A program that
+asks often should keep its last answer and try again.
+
+It works with every format, and leaves out what only GitHub knows: the merge,
+review and comment columns, the emoji, and GitHub's own stacks. It cannot tell
+that a pull request was merged or closed, so one is listed for as long as a
+local change names it.
+
+Which branch a pull request has is read from
+`refs/spr/<owner>/<name>/pull/<number>`, a symbolic ref to its remote-tracking
+branch that follows every fetch and push. The owner and name are those of
+`spr.githubRepository`, in lower case, with the dots of one like `.github`, which
+git does not allow in a ref, written `%2e`.
+`jj` does not show these refs or push them, and every workspace of a repository
+shares them.
+
+- `jj spr diff` records the branch of each pull request it pushes or finds up to
+  date.
+- `jj spr list` records those of your open pull requests local changes name. Run
+  it once for pull requests opened on another machine, or before branches were
+  recorded. This is all `jj spr list` writes, and where it cannot, it warns and
+  still prints the listing.
+- `jj spr land`, `close` and `cleanup` remove the record along with the branch.
+  `jj spr list` removes those whose branch is gone.
+
+A pull request whose branch is not recorded, or is gone, is `?` unless the
+change has conflicts. `jj git fetch` and then `jj spr list` puts that right for
+an open one. A branch in a fork is never recorded, and one that has not been
+fetched is recorded by the first `jj spr list` after it has. A branch is
+recorded for one pull request at a time, the last to have it. After changing
+`spr.githubRepository` or `spr.githubRemoteName`, run `jj spr list` again.
+
+#### JSON
+
+`--format json` prints one object on one line, and nothing else, on stdout.
+Warnings and errors go to stderr. An exit status of 0 means the object is
+whole. With nothing to list, `pull_requests` is empty.
+
+```json
+{
+  "version": 1,
+  "generated_sections": [["<!-- spr-stack -->", "<!-- /spr-stack -->"]],
+  "pull_requests": [
+    {
+      "url": "https://github.com/acme/codez/pull/12",
+      "number": 12,
+      "title": "Add the widget cache",
+      "stack": { "id": 1, "position": 2, "size": 3 },
+      "merge": "passing",
+      "reviews": "pending",
+      "comments": "quiet",
+      "local": {
+        "code": "changed",
+        "pushed_head": "57935f007c1c2c0f6b8d5a4e0b3a1f9e8d7c6b5a",
+        "commit": "7657936e1b7b43cdd9653377c40f33b6a1eeaff7",
+        "change": "npsmskrwzryo",
+        "title": "Add the widget cache",
+        "body": "Keeps widgets between requests."
+      }
+    }
+  ]
+}
+```
+
+A field with nothing to say is left out, and more may be added without
+`version` going up.
+
+- `generated_sections` - The first and last line of each section jj-spr adds to
+  a pull request's body. Always given, whether or not any body has one.
+- `title` - The title on GitHub.
+- `stack` - Left out for a pull request that is in no stack. `id` is shared by
+  the pull requests of one stack and means nothing outside this listing;
+  `position` counts from the one nearest the default branch.
+- `merge` - `draft`, `unknown`, `conflicts`, `failing`, `optional_failing`,
+  `running`, `passing` or `no_checks`.
+- `reviews` - `accepted`, `changes_requested`, `commented` or `pending`, or a
+  verdict jj-spr does not know, as GitHub spells it.
+- `comments` - `awaiting_reply`, `replied` or `quiet`.
+- `local.pushed_head` - The pull request head that was compared with. Left out
+  only where it is not known, and the code is then `unknown` or `conflict`.
+- `local.commit`, `local.change` - The local commit and its short change id.
+- `local.title`, `local.body` - What `jj spr diff --update-message` would write
+  to the pull request, without the stack section.
+- `local.reason` - Why the code is `unknown`.
+- `local.copies` - How many local changes name the pull request, where it is
+  more than one.
+
+To compare `local.body` with the body on GitHub, take the last complete section
+of each `generated_sections` pair out of the latter first. Under `spr.stackDisplay = section` it is the last thing in the
+body, between two lines of its own:
+
+```
+<!-- spr-stack -->
+---
+PR stack, review from the bottom up:
+- #13
+- #12 <- you are here
+<!-- /spr-stack -->
+```
+
+Then turn CRLF line ends, which GitHub's editor writes, into LF, drop the spaces
+at the end of each line, and trim both ends. `local.body` is already like that.
 
 ---
 

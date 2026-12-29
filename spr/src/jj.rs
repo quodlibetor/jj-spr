@@ -63,9 +63,23 @@ pub struct PreparedCommit {
     pub message_changed: bool,
 }
 
+/// What jj knows about a change that its git commit does not say.
+#[derive(Clone, Debug)]
+pub struct ChangeDetails {
+    /// Short, for display.
+    pub change_id: String,
+    /// Whether jj recorded a conflict in the change. The git tree of such a
+    /// commit is not the change's files: jj stores each side of the conflict in
+    /// a directory of its own, beside a note saying so.
+    pub conflict: bool,
+    /// Whether the same goes for the commit the change is on.
+    pub parent_conflict: bool,
+}
+
 pub struct Jujutsu {
     repo_path: PathBuf,
     jj_bin: PathBuf,
+    ignore_working_copy: bool,
     pub git_repo: git2::Repository,
 }
 
@@ -78,8 +92,19 @@ impl Jujutsu {
         Ok(Self {
             repo_path: workspace_root,
             jj_bin,
+            ignore_working_copy: false,
             git_repo,
         })
+    }
+
+    /// Only read: jj neither snapshots the working copy nor updates it, so edits
+    /// made since the last jj command are not seen, and the operation log is left
+    /// as it is even where jj commands that ran at the same time have forked it.
+    /// Until a jj command joins such a fork, there is no one state to read, and
+    /// reading fails.
+    pub fn ignoring_working_copy(mut self) -> Self {
+        self.ignore_working_copy = true;
+        self
     }
 
     pub fn git_command(&self) -> tokio::process::Command {
@@ -183,7 +208,49 @@ impl Jujutsu {
         Ok(commits)
     }
 
-    /// The pull requests of the local changes, grouped into stacks.
+    /// Every local change that has not landed, in `jj log` order: newest first.
+    pub fn get_local_changes(&self, config: &Config) -> Result<Vec<PreparedCommit>> {
+        let mut changes = self.get_prepared_commits_for_revset(config, LOCAL_CHANGES_REVSET)?;
+        changes.reverse();
+
+        Ok(changes)
+    }
+
+    /// What only jj knows about each of `commit_oids`, asked once for all of
+    /// them.
+    pub fn get_change_details(&self, commit_oids: &[Oid]) -> Result<HashMap<Oid, ChangeDetails>> {
+        if commit_oids.is_empty() {
+            return Ok(HashMap::new());
+        }
+
+        let output = self.run_captured_with_args([
+            "log",
+            "--no-graph",
+            "-r",
+            &any_of(commit_oids),
+            "--template",
+            r#"commit_id ++ " " ++ change_id.short() ++ " " ++ if(conflict, "conflict", "-") ++ " " ++ parents.map(|parent| if(parent.conflict(), "conflict", "-")).join(" ") ++ "\n""#,
+        ])?;
+
+        Ok(output
+            .lines()
+            .filter_map(|line| {
+                let mut fields = line.split(' ');
+                Some((
+                    Oid::from_str(fields.next()?).ok()?,
+                    ChangeDetails {
+                        change_id: fields.next()?.to_string(),
+                        conflict: fields.next()? == "conflict",
+                        // jj lists parents in git's order, and a pull request
+                        // is made from the diff against the first.
+                        parent_conflict: fields.next() == Some("conflict"),
+                    },
+                ))
+            })
+            .collect())
+    }
+
+    /// The pull requests of `changes`, grouped into stacks.
     ///
     /// Each group is one stack, and holds the pull request numbers of that
     /// stack's changes in `jj log` order: newest change first, so a stack
@@ -193,12 +260,7 @@ impl Jujutsu {
     /// A change that carries no pull request is left out, but it still joins
     /// the changes on either side of it into one stack, because the dependency
     /// between them is real whether or not the change between has been pushed.
-    pub fn get_local_pull_request_stacks(&self, config: &Config) -> Result<Vec<Vec<u64>>> {
-        // Back into the order `jj log` printed them in, which is the order the
-        // stacks are reported in.
-        let mut changes = self.get_prepared_commits_for_revset(config, LOCAL_CHANGES_REVSET)?;
-        changes.reverse();
-
+    pub fn get_pull_request_stacks(&self, changes: &[PreparedCommit]) -> Result<Vec<Vec<u64>>> {
         let position: HashMap<Oid, usize> = changes
             .iter()
             .enumerate()
@@ -207,7 +269,7 @@ impl Jujutsu {
 
         let mut pull_requests = Vec::with_capacity(changes.len());
         let mut parents = Vec::with_capacity(changes.len());
-        for change in &changes {
+        for change in changes {
             pull_requests.push(change.pull_request_number);
             parents.push(
                 self.git_repo
@@ -219,6 +281,34 @@ impl Jujutsu {
         }
 
         Ok(group_into_stacks(&pull_requests, &parents))
+    }
+
+    /// The commits each of `commit_oids` and its earlier versions were
+    /// rewritten from, as far back as jj remembers.
+    pub fn get_predecessors(&self, commit_oids: &[Oid]) -> Result<HashMap<Oid, Vec<Oid>>> {
+        if commit_oids.is_empty() {
+            return Ok(HashMap::new());
+        }
+
+        let output = self.run_captured_with_args([
+            "evolog",
+            "--no-graph",
+            "-r",
+            &any_of(commit_oids),
+            "--template",
+            r#"commit.commit_id() ++ " " ++ predecessors.map(|commit| commit.commit_id()).join(" ") ++ "\n""#,
+        ])?;
+
+        Ok(output
+            .lines()
+            .filter_map(|line| {
+                let mut oids = line.split_whitespace().map(Oid::from_str);
+                Some((
+                    oids.next()?.ok()?,
+                    oids.filter_map(|oid| oid.ok()).collect(),
+                ))
+            })
+            .collect())
     }
 
     pub fn check_no_uncommitted_changes(&self) -> Result<()> {
@@ -425,16 +515,11 @@ impl Jujutsu {
             return Ok(Default::default());
         }
 
-        let revset = commit_oids
-            .iter()
-            .map(Oid::to_string)
-            .collect::<Vec<_>>()
-            .join(" | ");
         let output = self.run_captured_with_args([
             "log",
             "--no-graph",
             "-r",
-            &revset,
+            &any_of(commit_oids),
             "--template",
             r#"commit_id ++ " " ++ change_id ++ "\n""#,
         ])?;
@@ -501,14 +586,38 @@ impl Jujutsu {
         S: AsRef<OsStr>,
     {
         let mut command = Command::new(&self.jj_bin);
+        // The output is parsed, so the user's settings must not colour or wrap
+        // it.
+        command.args([
+            "--color=never",
+            "--no-pager",
+            "--config=ui.log-word-wrap=false",
+        ]);
+        if self.ignore_working_copy {
+            // Naming the operation is what keeps jj from joining a forked
+            // operation log, which it does by writing to it.
+            command.args(["--ignore-working-copy", "--at-operation=@"]);
+            command.stdin(Stdio::null());
+            command.stderr(Stdio::piped());
+        }
         command.args(args);
         command.current_dir(&self.repo_path);
         command.stdout(Stdio::piped());
 
-        let child = command.spawn().context("jj failed to spawn".to_string())?;
-        let output = child
-            .wait_with_output()
-            .context("failed to wait for jj to exit".to_string())?;
+        let run = |command: &mut Command| {
+            command
+                .spawn()
+                .context("jj failed to spawn".to_string())?
+                .wait_with_output()
+                .context("failed to wait for jj to exit".to_string())
+        };
+        let mut output = run(&mut command)?;
+        if self.ignore_working_copy && !output.status.success() {
+            // For a moment while another jj command finishes, its operation and
+            // the one before are both the latest.
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            output = run(&mut command)?;
+        }
 
         if output.status.success() {
             let output = String::from_utf8(output.stdout)
@@ -525,6 +634,15 @@ impl Jujutsu {
             )))
         }
     }
+}
+
+/// A revset of exactly these commits.
+fn any_of(commit_oids: &[Oid]) -> String {
+    commit_oids
+        .iter()
+        .map(Oid::to_string)
+        .collect::<Vec<_>>()
+        .join(" | ")
 }
 
 /// Gather the pull requests of a set of changes into one list per stack.
@@ -598,7 +716,7 @@ fn get_jj_bin() -> PathBuf {
 /// Discover the Jujutsu workspace root from the given directory by running `jj root`.
 fn discover_workspace_root(jj_bin: &PathBuf, current_dir: &Path) -> Result<PathBuf> {
     let output = Command::new(jj_bin)
-        .arg("root")
+        .args(["--ignore-working-copy", "root"])
         .current_dir(current_dir)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -798,7 +916,8 @@ mod tests {
         let jj = Jujutsu::new(repo_path).expect("Failed to create Jujutsu instance");
 
         assert_eq!(
-            jj.get_local_pull_request_stacks(&config)
+            jj.get_local_changes(&config)
+                .and_then(|changes| jj.get_pull_request_stacks(&changes))
                 .expect("Failed to read the local stacks"),
             vec![vec![2, 1]],
             "the stack should be one group, newest change first"

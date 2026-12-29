@@ -30,9 +30,11 @@ use std::{cell::RefCell, collections::HashMap, path::Path, path::PathBuf, proces
 
 use jj_spr::{
     commands::{
+        cleanup::delete_branches,
         close::{CloseOptions, close},
         diff::{DiffOptions, diff},
         land::{LandOptions, land},
+        list::{GraphQl, ListOptions, list_from},
     },
     config::{BaseStrategy, Config, LandStrategy, StackDisplay},
     error::{Error, Result},
@@ -44,7 +46,9 @@ use jj_spr::{
         StackResult, StackedPullRequest, UnstackOutcome, base_branch_to_take_away,
     },
     jj::Jujutsu,
+    local_state::{Code, LocalState, Pushed, local_states},
     message::MessageSectionsMap,
+    pull_links,
 };
 
 const BRANCH_PREFIX: &str = "spr/test/";
@@ -63,6 +67,7 @@ struct FakePullRequest {
     sections: MessageSectionsMap,
     state: PullRequestState,
     draft: bool,
+    is_cross_repository: bool,
     /// The commit a merge landed this pull request as, where it has been merged.
     merged: Option<git2::Oid>,
     /// Where the head branch was when this pull request was closed.
@@ -159,6 +164,8 @@ struct FakeState {
     /// is answered with the same error, as the real client answers a batch
     /// GitHub gave up on.
     creates_before_a_timeout: Option<usize>,
+    /// Whether a base sent on its own is refused, as by a rule of the repository.
+    refuses_retargets: bool,
 }
 
 /// A GitHub that keeps its pull requests and stacks in memory and its branches in
@@ -487,6 +494,7 @@ impl FakeGitHub {
             state: PullRequestState::Open,
             head_oid_when_closed: None,
             draft,
+            is_cross_repository: false,
             merged: None,
         });
         state.calls.push(Call::Created {
@@ -518,6 +526,7 @@ impl FakeGitHub {
             sections: pull_request.sections.clone(),
             base: self.branch(&pull_request.base),
             head: self.branch(&pull_request.head),
+            is_cross_repository: pull_request.is_cross_repository,
             // Read off the remote at the moment of the call, exactly as the real
             // client does: it fetches the two refs and reads them back. A test
             // that pushes between two calls sees the difference, which is what
@@ -891,6 +900,9 @@ impl GitHubApi for FakeGitHub {
         old_base: &GitHubBranch,
     ) -> Result<bool> {
         self.round_trip().await;
+        if self.state.borrow().refuses_retargets {
+            return Err(Error::new(format!("#{number} may not be retargeted")));
+        }
         self.set_base(number, new_base.branch_name())?;
         self.state.borrow_mut().calls.push(Call::Retargeted {
             number,
@@ -2386,6 +2398,8 @@ async fn pull_requests_github_opened_before_failing_the_request_are_recorded() {
         .diff(&gh, &config)
         .await
         .expect_err("the top pull request was never opened");
+    let recorded = |number| local.recorded(number).is_some();
+    assert_eq!([1, 2, 3].map(recorded), [true, true, false]);
 
     gh.state.borrow_mut().creates_before_a_timeout = None;
     local.diff(&gh, &config).await.expect("the retry");
@@ -2704,6 +2718,8 @@ async fn landing_with_the_stack_merge_asks_github_once_and_keeps_the_stack() {
         "the branch of the pull request above must not be taken away: {}",
         branches[2]
     );
+    assert_eq!((local.recorded(1), local.recorded(2)), (None, None));
+    assert!(local.recorded(3).is_some());
 }
 
 /// `--stack` is refused where the branches would not survive the rebase GitHub
@@ -3935,5 +3951,1505 @@ async fn a_description_with_the_old_pull_request_label_is_rewritten_as_a_trailer
         calls_before,
         "the pull request the old label names is the one the run kept: {:?}",
         &gh.calls()[calls_before..]
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Where the local change stands against what is pushed
+//
+// Every state is worked out twice, once with the branches GitHub reports and
+// once from the ones recorded in the repository, and the two have to agree: the
+// second is what `jj spr list --local` prints.
+
+const STRATEGIES: [BaseStrategy; 3] = [
+    BaseStrategy::Synthetic,
+    BaseStrategy::Linear,
+    BaseStrategy::LinearRebase,
+];
+
+/// The pushed change with this title, as a revset. The commits on the pull
+/// request branches can have the title too, but not the trailer.
+fn titled(title: &str) -> String {
+    format!("subject(exact:\"{title}\") & description(substring:\"Pull-Request:\")")
+}
+
+impl Local {
+    fn run_jj(&self, args: &[&str]) {
+        run("jj", args, &self.repo);
+    }
+
+    /// Commit a file on the default branch and push it, as someone else's work
+    /// landing would leave it.
+    fn advance_master(&self, file: &str, content: &str) {
+        self.run_jj(&["new", &format!("{MASTER}@origin"), "-m", "landed by others"]);
+        std::fs::write(self.repo.join(file), content).expect("a test file");
+        self.run_jj(&["bookmark", "set", MASTER, "-r", "@"]);
+        self.run_jj(&["git", "push", "-b", MASTER]);
+        self.run_jj(&["new", "root()"]);
+    }
+
+    /// The remote-tracking branch recorded for a pull request.
+    fn recorded(&self, number: u64) -> Option<String> {
+        let out = std::process::Command::new("git")
+            .args([
+                "symbolic-ref",
+                "-q",
+                &format!("refs/spr/acme/widgets/pull/{number}"),
+            ])
+            .current_dir(&self.repo)
+            .output()
+            .expect("git");
+        out.status
+            .success()
+            .then(|| String::from_utf8_lossy(&out.stdout).trim().to_owned())
+    }
+
+    /// Forget a branch as a fetch does once it is deleted on the remote.
+    fn prune(&self, branch: &str) {
+        let tracking = format!("refs/remotes/origin/{branch}");
+        run("git", &["update-ref", "-d", &tracking], &self.repo);
+    }
+
+    fn assert_unknown(&self, config: &Config, number: u64) {
+        let state = &self.states_offline(config)[&number];
+        assert_eq!((state.code, &state.pushed_head), (Code::Unknown, &None));
+        let reason = state.reason.expect("a reason");
+        assert!(reason.contains("run `jj git fetch`, then `jj-spr list`"));
+    }
+
+    fn states_online(&self, gh: &FakeGitHub, config: &Config) -> HashMap<u64, LocalState> {
+        let jj = self.jj();
+        let pushed = gh
+            .state
+            .borrow()
+            .pull_requests
+            .iter()
+            .map(|pull_request| {
+                (
+                    pull_request.number,
+                    Pushed {
+                        head_oid: gh.tip(&pull_request.head),
+                        base_oid: gh.tip(&pull_request.base),
+                        base_branch: pull_request.base.clone(),
+                    },
+                )
+            })
+            .collect();
+
+        local_states(
+            &jj,
+            config,
+            &jj.get_local_changes(config).expect("the local changes"),
+            Some(&pushed),
+        )
+        .expect("the states")
+    }
+
+    fn states_offline(&self, config: &Config) -> HashMap<u64, LocalState> {
+        let jj = self.jj().ignoring_working_copy();
+
+        local_states(
+            &jj,
+            config,
+            &jj.get_local_changes(config).expect("the local changes"),
+            None,
+        )
+        .expect("the states")
+    }
+
+    /// The code of each pull request, lowest number first, and proof that it is
+    /// the same with GitHub and without.
+    fn codes(&self, gh: &FakeGitHub, config: &Config) -> Vec<Code> {
+        let sorted = |states: HashMap<u64, LocalState>| {
+            let mut states: Vec<_> = states.into_iter().collect();
+            states.sort_by_key(|&(number, _)| number);
+            states
+        };
+        let online = sorted(self.states_online(gh, config));
+        let offline = sorted(self.states_offline(config));
+        assert_eq!(offline, online, "GitHub and the refs should agree");
+
+        online.into_iter().map(|(_, state)| state.code).collect()
+    }
+}
+
+#[tokio::test]
+async fn a_stack_just_pushed_is_the_same_under_every_strategy() {
+    for strategy in STRATEGIES {
+        let local = Local::new();
+        let config = local.config(strategy, StackDisplay::Section);
+        let gh = local.github(&config);
+        local.stack(&["first", "second", "third"]);
+        local.diff(&gh, &config).await.expect("the push");
+
+        assert_eq!(
+            local.codes(&gh, &config),
+            [Code::Same, Code::Same, Code::Same],
+            "{strategy:?}"
+        );
+
+        let state = &local.states_offline(&config)[&2];
+        assert_eq!(
+            state.pushed_head,
+            Some(local.tip(&gh.head_of(2)).to_string())
+        );
+        assert_eq!(state.title.as_deref(), Some("second"));
+        assert_eq!(state.body, "the summary of second.");
+        assert_eq!(state.reason, None);
+        assert_eq!(state.copies, None);
+    }
+}
+
+/// The change below being amended gives the one above another base, and no
+/// change of its own.
+#[tokio::test]
+async fn amending_the_bottom_changes_it_and_only_rebases_the_one_above() {
+    for strategy in STRATEGIES {
+        let local = Local::new();
+        let config = local.config(strategy, StackDisplay::None);
+        let gh = local.github(&config);
+        local.stack(&["first", "second", "third"]);
+        local.diff(&gh, &config).await.expect("the push");
+
+        local.run_jj(&["edit", &titled("first")]);
+        local.write("first", "amended");
+        local.run_jj(&["status"]);
+        assert_eq!(
+            local.codes(&gh, &config),
+            [Code::Changed, Code::Rebased, Code::Rebased],
+            "{strategy:?}"
+        );
+
+        // And pushing it settles all three.
+        local.run_jj(&["edit", &titled("third")]);
+        local.amend(&gh, &config, "amend").await.expect("the push");
+        assert_eq!(
+            local.codes(&gh, &config),
+            [Code::Same, Code::Same, Code::Same],
+            "{strategy:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn amending_the_top_leaves_the_bottom_the_same() {
+    for strategy in STRATEGIES {
+        let local = Local::new();
+        let config = local.config(strategy, StackDisplay::None);
+        let gh = local.github(&config);
+        local.stack(&["first", "second"]);
+        local.diff(&gh, &config).await.expect("the push");
+
+        local.write("second", "amended");
+        local.run_jj(&["status"]);
+        assert_eq!(
+            local.codes(&gh, &config),
+            [Code::Same, Code::Changed],
+            "{strategy:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn moving_a_stack_to_a_newer_trunk_only_rebases_it() {
+    for strategy in STRATEGIES {
+        let local = Local::new();
+        let config = local.config(strategy, StackDisplay::None);
+        let gh = local.github(&config);
+        local.stack(&["first", "second"]);
+        local.diff(&gh, &config).await.expect("the push");
+
+        local.advance_master("landed.txt", "landed\n");
+        assert_eq!(
+            local.codes(&gh, &config),
+            [Code::Same, Code::Same],
+            "a trunk nobody moved to changes nothing, {strategy:?}"
+        );
+
+        local.run_jj(&["rebase", "-s", &titled("first"), "-o", "main@origin"]);
+        assert_eq!(
+            local.codes(&gh, &config),
+            [Code::Rebased, Code::Rebased],
+            "{strategy:?}"
+        );
+    }
+}
+
+/// Once the bottom has landed, the branch above still carries its commits, so
+/// the pull request's diff takes them in until it is pushed again. They are not
+/// something the local change lost.
+#[tokio::test]
+async fn landing_the_bottom_only_rebases_the_one_above() {
+    for strategy in STRATEGIES {
+        let local = Local::new();
+        let config = local.config(strategy, StackDisplay::None);
+        let gh = local.github(&config);
+        local.stack(&["first", "second"]);
+        local.diff(&gh, &config).await.expect("the push");
+
+        local
+            .land(&gh, &config, &["-r", &titled("first")])
+            .await
+            .expect("the land");
+        local.run_jj(&["git", "fetch"]);
+        local.run_jj(&["rebase", "-r", &titled("second"), "-o", "main@origin"]);
+
+        assert_eq!(
+            local.states_online(&gh, &config)[&2].code,
+            Code::Rebased,
+            "{strategy:?}"
+        );
+        assert_eq!(
+            local.states_offline(&config)[&2].code,
+            Code::Rebased,
+            "{strategy:?}"
+        );
+    }
+}
+
+/// A hunk squashed from one change of a stack into the next leaves the top's
+/// tree as it was, and both diffs different.
+#[tokio::test]
+async fn moving_content_between_two_changes_changes_both() {
+    for strategy in STRATEGIES {
+        let local = Local::new();
+        let config = local.config(strategy, StackDisplay::None);
+        let gh = local.github(&config);
+        local.stack(&["first", "second"]);
+        std::fs::write(local.repo.join("extra"), "extra\n").expect("a test file");
+        local.diff(&gh, &config).await.expect("the push");
+
+        local.run_jj(&[
+            "squash",
+            "--from",
+            &titled("second"),
+            "--into",
+            &titled("first"),
+            "extra",
+        ]);
+        assert_eq!(
+            local.codes(&gh, &config),
+            [Code::Changed, Code::Changed],
+            "{strategy:?}"
+        );
+    }
+}
+
+/// What moved down may be all the change held when it was first pushed. Its own
+/// earlier commit is then what the change below looks like now, and is still no
+/// base of it.
+#[tokio::test]
+async fn moving_the_first_round_of_a_change_below_changes_both() {
+    for strategy in STRATEGIES {
+        let local = Local::new();
+        let config = local.config(strategy, StackDisplay::None);
+        let gh = local.github(&config);
+        local.stack(&["first", "second"]);
+        local.diff(&gh, &config).await.expect("the push");
+        std::fs::write(local.repo.join("extra"), "extra\n").expect("a test file");
+        local
+            .amend(&gh, &config, "more")
+            .await
+            .expect("the second round");
+        assert_eq!(
+            local.codes(&gh, &config),
+            [Code::Same, Code::Same],
+            "{strategy:?}"
+        );
+
+        local.run_jj(&[
+            "squash",
+            "--from",
+            &titled("second"),
+            "--into",
+            &titled("first"),
+            "second",
+        ]);
+        assert_eq!(
+            local.codes(&gh, &config),
+            [Code::Changed, Code::Changed],
+            "{strategy:?}"
+        );
+    }
+}
+
+/// A conflict is jj's to report: the git tree of a conflicted commit is not its
+/// files. The change above inherits it until it resolves it, and then has a
+/// parent there is no diff from.
+#[tokio::test]
+async fn a_conflicted_change_is_a_conflict() {
+    let local = Local::new();
+    let config = local.config(BaseStrategy::LinearRebase, StackDisplay::None);
+    let gh = local.github(&config);
+    local.stack(&["first", "second"]);
+    local.diff(&gh, &config).await.expect("the push");
+
+    local.advance_master("first", "landed first\n");
+    local.run_jj(&["rebase", "-s", &titled("first"), "-o", "main@origin"]);
+    assert_eq!(local.codes(&gh, &config), [Code::Conflict, Code::Conflict]);
+
+    // It is one whatever was pushed, so not finding the branch hides nothing.
+    let branch = format!("refs/remotes/origin/{}", gh.head_of(1));
+    let tip = local.tip(&gh.head_of(1)).to_string();
+    run("git", &["update-ref", "-d", &branch], &local.repo);
+    let state = &local.states_offline(&config)[&1];
+    assert_eq!(state.code, Code::Conflict);
+    assert_eq!(state.pushed_head, None);
+    assert_eq!(state.reason, None);
+    run("git", &["update-ref", &branch, &tip], &local.repo);
+
+    local.run_jj(&["edit", &titled("second")]);
+    local.write("first", "resolved");
+    local.run_jj(&["status"]);
+    assert_eq!(local.codes(&gh, &config), [Code::Conflict, Code::Unknown]);
+    assert_eq!(
+        local.states_offline(&config)[&2].reason,
+        Some("the change below has conflicts")
+    );
+}
+
+/// Without its remote-tracking ref the recorded branch leads nowhere, and with
+/// GitHub's answer but not the commit there is nothing to compare with.
+#[tokio::test]
+async fn a_head_that_is_not_here_is_unknown() {
+    let local = Local::new();
+    let config = local.config(BaseStrategy::LinearRebase, StackDisplay::None);
+    let gh = local.github(&config);
+    local.stack(&["first", "second"]);
+    local.diff(&gh, &config).await.expect("the push");
+
+    local.prune(&gh.head_of(2));
+    assert_eq!(local.states_offline(&config)[&1].code, Code::Same);
+    local.assert_unknown(&config, 2);
+
+    let jj = local.jj();
+    let elsewhere = git2::Oid::from_str(&"1".repeat(40)).expect("an oid");
+    let pushed = HashMap::from([(
+        1,
+        Pushed {
+            head_oid: elsewhere,
+            base_oid: elsewhere,
+            base_branch: MASTER.to_string(),
+        },
+    )]);
+    let changes = jj.get_local_changes(&config).expect("the local changes");
+    let states = local_states(&jj, &config, &changes, Some(&pushed)).expect("the states");
+    assert_eq!(states.len(), 1, "only what GitHub listed: {states:?}");
+    assert_eq!(states[&1].code, Code::Unknown);
+    assert_eq!(states[&1].pushed_head, Some(elsewhere.to_string()));
+}
+
+/// The branch keeps the name of the title the pull request was opened with.
+#[tokio::test]
+async fn a_retitled_change_is_still_compared_with_its_branch() {
+    let local = Local::new();
+    let config = local.config(BaseStrategy::LinearRebase, StackDisplay::None);
+    let gh = local.github(&config);
+    local.stack(&["first"]);
+    local.diff(&gh, &config).await.expect("the push");
+
+    local.write("first", "amended");
+    let message = run(
+        "jj",
+        &["log", "-r", "@", "--no-graph", "-T", "description"],
+        &local.repo,
+    );
+    local.run_jj(&["describe", "-m", &message.replacen("first", "renamed", 1)]);
+
+    assert_eq!(local.codes(&gh, &config), [Code::Changed]);
+    assert_eq!(
+        local.states_offline(&config)[&1].title.as_deref(),
+        Some("renamed")
+    );
+}
+
+/// Two pull requests with one title differ only in the number on the branch.
+#[tokio::test]
+async fn changes_with_one_title_keep_to_their_own_branches() {
+    let local = Local::new();
+    let config = local.config(BaseStrategy::LinearRebase, StackDisplay::None);
+    let gh = local.github(&config);
+    for content in ["one", "two"] {
+        local.run_jj(&["new", "trunk()", "-m", &describe("twin")]);
+        local.write("twin", content);
+        local.diff(&gh, &config).await.expect("the push");
+    }
+    assert_ne!(gh.head_of(1), gh.head_of(2));
+
+    local.write("twin", "amended");
+    local.run_jj(&["status"]);
+    assert_eq!(local.codes(&gh, &config), [Code::Same, Code::Changed]);
+
+    // The other one's branch is no stand-in for one that is gone.
+    local.prune(&gh.head_of(2));
+    assert_eq!(local.states_offline(&config)[&1].code, Code::Same);
+    local.assert_unknown(&config, 2);
+}
+
+/// GitHub's "Update branch" merges the default branch into the pull request's,
+/// which moves the merge base and leaves the diff alone.
+#[tokio::test]
+async fn a_trunk_merged_into_the_branch_is_not_a_change() {
+    let local = Local::new();
+    let config = local.config(BaseStrategy::LinearRebase, StackDisplay::None);
+    let gh = local.github(&config);
+    local.stack(&["first"]);
+    local.diff(&gh, &config).await.expect("the push");
+    local.advance_master("landed.txt", "landed\n");
+
+    let clone = local.repo.parent().unwrap().join("clone");
+    let head = gh.head_of(1);
+    run(
+        "git",
+        &[
+            "clone",
+            "-b",
+            &head,
+            local.remote.to_str().unwrap(),
+            clone.to_str().unwrap(),
+        ],
+        &local.remote,
+    );
+    for args in [
+        &["config", "user.name", "GitHub"][..],
+        &["config", "user.email", "github@example.com"],
+        &[
+            "merge",
+            "--no-ff",
+            "-m",
+            "Merge branch 'main'",
+            "origin/main",
+        ],
+        &["push", "origin", "HEAD"],
+    ] {
+        run("git", args, &clone);
+    }
+    local.run_jj(&["git", "fetch"]);
+    assert_eq!(local.codes(&gh, &config), [Code::Rebased]);
+
+    local.run_jj(&["rebase", "-s", &titled("first"), "-o", "main@origin"]);
+    assert_eq!(local.codes(&gh, &config), [Code::Same]);
+}
+
+/// A change with the marker is pushed as it would be on the default branch, so
+/// that is what its branch is compared with.
+#[tokio::test]
+async fn a_cherry_picked_change_is_compared_on_the_default_branch() {
+    let local = Local::new();
+    let config = local.config(BaseStrategy::LinearRebase, StackDisplay::None);
+    let gh = local.github(&config);
+    local.stack(&["first", "second"]);
+    local
+        .diff_with(&gh, &config, &["-r", "@", "--cherry-pick"])
+        .await
+        .expect("the push");
+    assert_eq!(gh.base_of(1), MASTER);
+    assert_eq!(local.codes(&gh, &config), [Code::Same]);
+
+    local.write("second", "amended");
+    local.run_jj(&["status"]);
+    assert_eq!(local.codes(&gh, &config), [Code::Changed]);
+}
+
+/// Carrying the change onto the default branch follows a file the change below
+/// renamed, so the pull request edits it under its old name.
+#[tokio::test]
+async fn a_cherry_picked_edit_of_a_file_renamed_below_is_the_same() {
+    let local = Local::new();
+    let config = local.config(BaseStrategy::LinearRebase, StackDisplay::None);
+    let gh = local.github(&config);
+    let lines = "1\n2\n3\n4\n5\n6\n7\n8\n";
+    local.advance_master("old-name", lines);
+    local.stack(&["first"]);
+    std::fs::rename(local.repo.join("old-name"), local.repo.join("new-name")).expect("the rename");
+    local.run_jj(&["new", "-m", &describe("second")]);
+    std::fs::write(local.repo.join("new-name"), lines.replace("8", "eight")).expect("a test file");
+    local
+        .diff_with(&gh, &config, &["-r", "@", "--cherry-pick"])
+        .await
+        .expect("the push");
+    assert_eq!(local.codes(&gh, &config), [Code::Same]);
+
+    std::fs::write(local.repo.join("new-name"), lines.replace("8", "ate")).expect("a test file");
+    local.run_jj(&["status"]);
+    // What this makes on the default branch is in no commit yet.
+    let objects = || run("git", &["count-objects", "-v"], &local.repo);
+    let stored = objects();
+    assert_eq!(local.codes(&gh, &config), [Code::Changed]);
+    assert_eq!(objects(), stored, "a comparison should store nothing");
+}
+
+#[tokio::test]
+async fn a_change_emptied_since_it_was_pushed_is_changed() {
+    let local = Local::new();
+    let config = local.config(BaseStrategy::LinearRebase, StackDisplay::None);
+    let gh = local.github(&config);
+    local.stack(&["first", "second"]);
+    local.diff(&gh, &config).await.expect("the push");
+
+    local.run_jj(&["restore"]);
+    assert_eq!(local.codes(&gh, &config), [Code::Same, Code::Changed]);
+}
+
+/// An empty change has the tree of the one below it, which must not pass for
+/// its own.
+#[tokio::test]
+async fn an_empty_change_pushed_as_it_is_is_the_same() {
+    for strategy in STRATEGIES {
+        let local = Local::new();
+        let config = local.config(strategy, StackDisplay::None);
+        let gh = local.github(&config);
+        local.stack(&["first", "second"]);
+        local.run_jj(&["restore"]);
+        local.diff(&gh, &config).await.expect("the push");
+
+        assert_eq!(
+            local.codes(&gh, &config),
+            [Code::Same, Code::Same],
+            "{strategy:?}"
+        );
+    }
+}
+
+/// Of several local changes naming one pull request, the one with work that is
+/// not pushed is reported, whichever jj lists first.
+#[tokio::test]
+async fn the_copy_with_unpushed_work_is_the_one_reported() {
+    let local = Local::new();
+    let config = local.config(BaseStrategy::LinearRebase, StackDisplay::None);
+    let gh = local.github(&config);
+    local.stack(&["first"]);
+    local.diff(&gh, &config).await.expect("the push");
+
+    local.run_jj(&["duplicate", "@"]);
+    assert_eq!(local.codes(&gh, &config), [Code::Same]);
+    assert_eq!(local.states_offline(&config)[&1].copies, Some(2));
+
+    for other in ["", " ~ @"] {
+        local.run_jj(&["edit", &format!("latest({}{other})", titled("first"))]);
+        local.write("first", "amended");
+        local.run_jj(&["status"]);
+        assert_eq!(local.codes(&gh, &config), [Code::Changed]);
+        assert_eq!(local.states_offline(&config)[&1].copies, Some(2));
+        local.write("first", "first");
+        local.run_jj(&["status"]);
+        assert_eq!(local.codes(&gh, &config), [Code::Same]);
+    }
+}
+
+/// A divergent change is two commits with one change id, and is treated as any
+/// other two copies.
+#[tokio::test]
+async fn a_divergent_change_is_reported_once() {
+    let local = Local::new();
+    let config = local.config(BaseStrategy::LinearRebase, StackDisplay::None);
+    let gh = local.github(&config);
+    local.stack(&["first"]);
+    local.diff(&gh, &config).await.expect("the push");
+
+    let before = run(
+        "jj",
+        &["op", "log", "-n1", "--no-graph", "-T", "id.short()"],
+        &local.repo,
+    );
+    local.write("first", "one way");
+    local.run_jj(&["status"]);
+    local.run_jj(&["--at-op", &before, "describe", "-m", &{
+        let message = run(
+            "jj",
+            &["log", "-r", "@", "--no-graph", "-T", "description"],
+            &local.repo,
+        );
+        message.replace("the summary", "another summary")
+    }]);
+    local.run_jj(&["log"]);
+
+    assert_eq!(local.codes(&gh, &config), [Code::Changed]);
+    assert_eq!(local.states_offline(&config)[&1].copies, Some(2));
+}
+
+/// `jj spr diff` does not push past a fork, so amending below one leaves both
+/// branches above on a commit the branch below no longer has.
+#[tokio::test]
+async fn a_branch_left_behind_by_a_rewritten_base_is_only_rebased() {
+    for strategy in STRATEGIES {
+        let local = Local::new();
+        let config = local.config(strategy, StackDisplay::None);
+        let gh = local.github(&config);
+        local.stack(&["first", "second"]);
+        local.diff(&gh, &config).await.expect("the push");
+        local.run_jj(&["new", &titled("first"), "-m", &describe("other")]);
+        local.write("other", "other");
+        local.diff(&gh, &config).await.expect("the second push");
+
+        local.run_jj(&["edit", &titled("first")]);
+        local.write("first", "amended");
+        local
+            .diff_with(&gh, &config, &["-r", "@", "-m", "amend"])
+            .await
+            .expect("the push of the bottom alone");
+        assert_eq!(
+            local.codes(&gh, &config),
+            [Code::Same, Code::Rebased, Code::Rebased],
+            "{strategy:?}"
+        );
+    }
+}
+
+/// Swapping two changes gives each another base. The branch now below was
+/// pushed above this one, so it meets this one's at this one's own commit.
+#[tokio::test]
+async fn swapping_two_changes_only_rebases_them() {
+    for strategy in STRATEGIES {
+        let local = Local::new();
+        let config = local.config(strategy, StackDisplay::None);
+        let gh = local.github(&config);
+        local.stack(&["first", "second"]);
+        local.diff(&gh, &config).await.expect("the push");
+
+        local.run_jj(&[
+            "rebase",
+            "-r",
+            &titled("second"),
+            "--before",
+            &titled("first"),
+        ]);
+        assert_eq!(
+            local.codes(&gh, &config),
+            [Code::Rebased, Code::Rebased],
+            "{strategy:?}"
+        );
+    }
+}
+
+/// A change split off another shares its past but not its branch.
+#[tokio::test]
+async fn a_change_split_off_a_pushed_one_has_its_own_branch() {
+    let local = Local::new();
+    let config = local.config(BaseStrategy::LinearRebase, StackDisplay::None);
+    let gh = local.github(&config);
+    local.stack(&["first"]);
+    std::fs::write(local.repo.join("extra"), "extra\n").expect("a test file");
+    local.diff(&gh, &config).await.expect("the push");
+
+    local.run_jj(&["split", "-m", &describe("split off"), "extra"]);
+    local.run_jj(&["edit", &titled("first")]);
+    local.amend(&gh, &config, "split").await.expect("the push");
+    assert_eq!(local.codes(&gh, &config), [Code::Same, Code::Same]);
+}
+
+/// Binary files, modes and renames go through real commits here; the merge
+/// rules themselves are unit tests.
+#[cfg(unix)]
+#[tokio::test]
+async fn binary_files_modes_and_renames_survive_a_rebase() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let local = Local::new();
+    let config = local.config(BaseStrategy::LinearRebase, StackDisplay::None);
+    let gh = local.github(&config);
+    let path = |name: &str| local.repo.join(name);
+
+    local.advance_master("script", "echo\n");
+    local.stack(&["first"]);
+    std::fs::rename(path("seed.txt"), path("moved.txt")).expect("the rename");
+    std::fs::write(path("image"), b"\0\x01\x02").expect("a binary file");
+    std::fs::set_permissions(path("script"), std::fs::Permissions::from_mode(0o755))
+        .expect("the mode");
+    local.diff(&gh, &config).await.expect("the push");
+    assert_eq!(local.codes(&gh, &config), [Code::Same]);
+
+    local.advance_master("landed.txt", "landed\n");
+    local.run_jj(&["rebase", "-s", &titled("first"), "-o", "main@origin"]);
+    assert_eq!(local.codes(&gh, &config), [Code::Rebased]);
+
+    local.run_jj(&["edit", &titled("first")]);
+    std::fs::set_permissions(path("script"), std::fs::Permissions::from_mode(0o644))
+        .expect("the mode");
+    local.run_jj(&["status"]);
+    assert_eq!(local.codes(&gh, &config), [Code::Changed]);
+}
+
+/// A branch pushed on two versions of the one below keeps both as commits.
+/// Only the later is its base: taking the change below back to the earlier one
+/// by moving content up is an edit to both.
+#[tokio::test]
+async fn moving_the_second_round_of_the_change_below_up_changes_both() {
+    for strategy in STRATEGIES {
+        let local = Local::new();
+        let config = local.config(strategy, StackDisplay::None);
+        let gh = local.github(&config);
+        local.stack(&["first", "second"]);
+        local.diff(&gh, &config).await.expect("the push");
+        local.run_jj(&["edit", &titled("first")]);
+        std::fs::write(local.repo.join("extra"), "extra\n").expect("a test file");
+        local.run_jj(&["status"]);
+        local.run_jj(&["edit", &titled("second")]);
+        local
+            .amend(&gh, &config, "more below")
+            .await
+            .expect("the second round");
+        assert_eq!(
+            local.codes(&gh, &config),
+            [Code::Same, Code::Same],
+            "{strategy:?}"
+        );
+
+        local.run_jj(&[
+            "squash",
+            "--from",
+            &titled("first"),
+            "--into",
+            &titled("second"),
+            "extra",
+        ]);
+        assert_eq!(
+            local.codes(&gh, &config),
+            [Code::Changed, Code::Changed],
+            "{strategy:?}"
+        );
+    }
+}
+
+/// Folding one change into another leaves the other pull request's branch with a
+/// tree and a title from this one's past, which do not make it this one's.
+#[tokio::test]
+async fn a_folded_change_is_compared_with_no_branch_but_its_own() {
+    for (from, into, kept) in [("first", "second", 2), ("second", "first", 1)] {
+        let local = Local::new();
+        let config = local.config(BaseStrategy::LinearRebase, StackDisplay::None);
+        let gh = local.github(&config);
+        local.stack(&["first", "second"]);
+        local.diff(&gh, &config).await.expect("the push");
+        local.run_jj(&[
+            "squash",
+            "--from",
+            &titled(from),
+            "--into",
+            &titled(into),
+            "--use-destination-message",
+        ]);
+        assert_eq!(
+            local.states_offline(&config)[&kept].pushed_head,
+            Some(local.tip(&gh.head_of(kept)).to_string())
+        );
+
+        local.prune(&gh.head_of(kept));
+        local.assert_unknown(&config, kept);
+    }
+}
+
+/// A branch named after the change's title and holding exactly what it holds
+/// is still only a guess where nothing is recorded.
+#[tokio::test]
+async fn a_pull_request_opened_elsewhere_is_unknown_until_its_branch_is_recorded() {
+    let local = Local::new();
+    let config = local.config(BaseStrategy::LinearRebase, StackDisplay::None);
+    let gh = local.github(&config);
+    local.stack(&["first"]);
+    local.diff(&gh, &config).await.expect("the push");
+    run(
+        "git",
+        &["symbolic-ref", "-d", "refs/spr/acme/widgets/pull/1"],
+        &local.repo,
+    );
+    local.assert_unknown(&config, 1);
+
+    let head = config.new_github_branch(&gh.head_of(1));
+    pull_links::record(&local.jj().git_repo, &config, &[(1, head)]);
+    assert_eq!(local.codes(&gh, &config), [Code::Same]);
+}
+
+/// The branch below is behind its change, so the one above goes onto it as it
+/// is on GitHub, and holds no tree the change ever had.
+#[tokio::test]
+async fn a_change_pushed_onto_a_branch_that_is_behind_is_still_matched() {
+    for strategy in [BaseStrategy::Linear, BaseStrategy::LinearRebase] {
+        let local = Local::new();
+        let config = local.config(strategy, StackDisplay::None);
+        let gh = local.github(&config);
+        local.stack(&["first", "second"]);
+        local.diff(&gh, &config).await.expect("the push");
+        local.run_jj(&["edit", &titled("first")]);
+        local.write("first", "amended");
+        local.run_jj(&["status"]);
+        local.run_jj(&["edit", &titled("second")]);
+        local.write("second", "amended");
+        local
+            .diff_with(&gh, &config, &["-r", "@", "--no-cherry-pick", "-m", "top"])
+            .await
+            .expect("the push of the top alone");
+        assert_eq!(
+            local.codes(&gh, &config),
+            [Code::Changed, Code::Rebased],
+            "{strategy:?}"
+        );
+
+        local.write("second", "amended again");
+        local.run_jj(&["status"]);
+        assert_eq!(
+            local.codes(&gh, &config),
+            [Code::Changed, Code::Changed],
+            "{strategy:?}"
+        );
+    }
+}
+
+/// Somebody else's commit on the branch, or one from another machine, is a
+/// difference once it is fetched.
+#[tokio::test]
+async fn a_commit_pushed_from_elsewhere_is_a_change() {
+    let local = Local::new();
+    let config = local.config(BaseStrategy::LinearRebase, StackDisplay::None);
+    let gh = local.github(&config);
+    local.stack(&["first", "second"]);
+    local.diff(&gh, &config).await.expect("the push");
+
+    let clone = local.repo.parent().unwrap().join("clone");
+    let (remote, head) = (local.remote.to_str().unwrap(), gh.head_of(2));
+    run(
+        "git",
+        &["clone", "-b", &head, remote, clone.to_str().unwrap()],
+        &local.remote,
+    );
+    std::fs::write(clone.join("theirs"), "theirs\n").expect("a test file");
+    for args in [
+        &["add", "theirs"][..],
+        &[
+            "-c",
+            "user.name=them",
+            "-c",
+            "user.email=them@example.com",
+            "commit",
+            "-m",
+            "theirs",
+        ],
+        &["push", "origin", "HEAD"],
+    ] {
+        run("git", args, &clone);
+    }
+    local.run_jj(&["git", "fetch"]);
+    assert_eq!(local.codes(&gh, &config), [Code::Same, Code::Changed]);
+}
+
+/// A file that cannot be read, as in a partial clone, is a gap in what is known
+/// about one pull request and no reason to say nothing about the rest.
+#[tokio::test]
+async fn an_object_that_is_not_here_leaves_the_other_pull_requests_alone() {
+    let local = Local::new();
+    let config = local.config(BaseStrategy::LinearRebase, StackDisplay::None);
+    let gh = local.github(&config);
+    local.advance_master("shared", "1\n2\n3\n4\n5\n6\n7\n8\n");
+    local.stack(&["first"]);
+    local.diff(&gh, &config).await.expect("the push");
+    local.run_jj(&["new", "trunk()", "-m", &describe("second")]);
+    let edit = |content: &str| {
+        std::fs::write(local.repo.join("shared"), content).expect("a test file");
+    };
+    edit("1\n2\n3\n4\n5\n6\n7\neight\n");
+    local.diff(&gh, &config).await.expect("the second push");
+    let pushed = run(
+        "git",
+        &["rev-parse", &format!("origin/{}:shared", gh.head_of(2))],
+        &local.repo,
+    );
+    local.advance_master("shared", "one\n2\n3\n4\n5\n6\n7\n8\n");
+    local.run_jj(&["rebase", "-r", &titled("second"), "-o", "main@origin"]);
+    assert_eq!(local.codes(&gh, &config), [Code::Same, Code::Rebased]);
+
+    let object = format!(".git/objects/{}/{}", &pushed[..2], &pushed[2..]);
+    std::fs::remove_file(local.repo.join(object)).expect("the pushed file");
+    let states = local.states_online(&gh, &config);
+    assert_eq!(states[&1].code, Code::Same);
+    assert_eq!(states[&2].code, Code::Unknown);
+    assert!(states[&2].reason.is_some());
+}
+
+/// Whatever is on the recorded branch is what was pushed.
+#[tokio::test]
+async fn a_recorded_branch_with_unrelated_content_is_a_change() {
+    let local = Local::new();
+    let config = local.config(BaseStrategy::LinearRebase, StackDisplay::None);
+    let gh = local.github(&config);
+    local.stack(&["first"]);
+    local.diff(&gh, &config).await.expect("the push");
+    local.advance_master("theirs", "theirs\n");
+    local.advance_master("more", "more\n");
+    let refspec = format!("main~1:refs/heads/{}", gh.head_of(1));
+    run("git", &["push", "-f", "origin", &refspec], &local.repo);
+    assert_eq!(local.codes(&gh, &config), [Code::Changed]);
+}
+
+/// A pull request made by hand has whatever branch its author gave it, and can
+/// be the base of one that was not.
+#[tokio::test]
+async fn a_branch_without_the_prefix_is_compared_like_any_other() {
+    for strategy in STRATEGIES {
+        let local = Local::new();
+        let config = local.config(strategy, StackDisplay::None);
+        let gh = local.github(&config);
+        local.stack(&["first", "second"]);
+        local.diff(&gh, &config).await.expect("the push");
+
+        let (old, new) = (gh.head_of(1), "by-hand");
+        let refspec = format!("origin/{old}:refs/heads/{new}");
+        run("git", &["push", "origin", &refspec], &local.repo);
+        run("git", &["push", "origin", "--delete", &old], &local.repo);
+        for pull_request in &mut gh.state.borrow_mut().pull_requests {
+            for branch in [&mut pull_request.head, &mut pull_request.base] {
+                if *branch == old {
+                    *branch = new.to_string();
+                }
+            }
+        }
+        local.assert_unknown(&config, 1);
+        let head = config.new_github_branch(new);
+        pull_links::record(&local.jj().git_repo, &config, &[(1, head)]);
+        assert_eq!(
+            local.codes(&gh, &config),
+            [Code::Same, Code::Same],
+            "{strategy:?}"
+        );
+
+        local.run_jj(&["edit", &titled("first")]);
+        local.write("first", "amended");
+        local.run_jj(&["status"]);
+        assert_eq!(
+            local.codes(&gh, &config),
+            [Code::Changed, Code::Rebased],
+            "{strategy:?}"
+        );
+    }
+}
+
+/// Which of two branches a commit is on cannot be told from the commit.
+#[tokio::test]
+async fn two_pull_requests_on_one_commit_keep_to_their_own_changes() {
+    for strategy in [BaseStrategy::Linear, BaseStrategy::LinearRebase] {
+        let local = Local::new();
+        let config = local.config(strategy, StackDisplay::None);
+        let gh = local.github(&config);
+        local.stack(&["first", "second"]);
+        local.diff(&gh, &config).await.expect("the push");
+        let refspec = format!("origin/{}:refs/heads/{}", gh.head_of(1), gh.head_of(2));
+        run("git", &["push", "-f", "origin", &refspec], &local.repo);
+        assert_eq!(local.tip(&gh.head_of(1)), local.tip(&gh.head_of(2)));
+
+        assert_eq!(
+            local.codes(&gh, &config),
+            [Code::Same, Code::Changed],
+            "{strategy:?}"
+        );
+        local.run_jj(&["restore"]);
+        assert_eq!(
+            local.codes(&gh, &config),
+            [Code::Same, Code::Same],
+            "{strategy:?}"
+        );
+    }
+}
+
+/// The branch of a pull request that is finished with can come back as that of
+/// the next change with its title, holding just what it held.
+#[tokio::test]
+async fn a_reused_branch_is_not_the_old_pull_requests() {
+    let local = Local::new();
+    let config = local.config(BaseStrategy::LinearRebase, StackDisplay::None);
+    let gh = local.github(&config);
+    local.stack(&["twin"]);
+    local.diff(&gh, &config).await.expect("the push");
+    let branch = gh.head_of(1);
+    run("git", &["push", "origin", "--delete", &branch], &local.repo);
+    local.run_jj(&["git", "fetch"]);
+
+    local.stack(&["twin"]);
+    local.diff(&gh, &config).await.expect("the second push");
+    assert_eq!(gh.head_of(2), branch);
+    assert_eq!(local.recorded(1), None);
+    local.assert_unknown(&config, 1);
+    assert_eq!(local.states_offline(&config)[&2].code, Code::Same);
+}
+
+/// A remote of another name can be another repository.
+#[tokio::test]
+async fn a_branch_recorded_for_another_remote_is_unknown() {
+    let local = Local::new();
+    let config = local.config(BaseStrategy::LinearRebase, StackDisplay::None);
+    let gh = local.github(&config);
+    local.stack(&["first"]);
+    local.diff(&gh, &config).await.expect("the push");
+    let config = Config {
+        remote_name: "upstream".to_string(),
+        ..config
+    };
+    local.assert_unknown(&config, 1);
+}
+
+/// The trailer says which pull request a change is, whatever it was before.
+#[tokio::test]
+async fn a_change_given_another_trailer_is_compared_with_the_pull_request_it_names() {
+    let local = Local::new();
+    let config = local.config(BaseStrategy::LinearRebase, StackDisplay::None);
+    let gh = local.github(&config);
+    local.stack(&["first"]);
+    local.diff(&gh, &config).await.expect("the push");
+    local.stack(&["second"]);
+    local.diff(&gh, &config).await.expect("the second push");
+    let give = |number: u64| {
+        let message = run(
+            "jj",
+            &["log", "-r", "@", "--no-graph", "-T", "description"],
+            &local.repo,
+        );
+        let (rest, _) = message.rsplit_once("/pull/").expect("a trailer");
+        local.run_jj(&["describe", "-m", &format!("{rest}/pull/{number}")]);
+    };
+
+    // The change that was the first pull request's is out of the way.
+    local.run_jj(&["abandon", &titled("first")]);
+    give(1);
+    assert_eq!(local.codes(&gh, &config), [Code::Changed]);
+    assert_eq!(
+        local.states_offline(&config)[&1].pushed_head,
+        Some(local.tip(&gh.head_of(1)).to_string())
+    );
+
+    give(99);
+    local.assert_unknown(&config, 99);
+}
+
+// ---------------------------------------------------------------------------
+// The recorded branches
+
+#[tokio::test]
+async fn a_run_records_the_branches_of_its_pull_requests() {
+    for strategy in STRATEGIES {
+        let local = Local::new();
+        let config = local.config(strategy, StackDisplay::None);
+        let gh = local.github(&config);
+        local.stack(&["first", "second"]);
+
+        local
+            .diff_with(
+                &gh,
+                &config,
+                &["--all", "-r", "trunk()..@", "--dry-run", "-m", "try"],
+            )
+            .await
+            .expect("the dry run");
+        assert_eq!(local.recorded(1), None);
+
+        local.diff(&gh, &config).await.expect("the push");
+        let tracking = |number| Some(format!("refs/remotes/origin/{}", gh.head_of(number)));
+        assert_eq!(local.recorded(1), tracking(1), "{strategy:?}");
+        assert_eq!(local.recorded(2), tracking(2), "{strategy:?}");
+
+        // One that points elsewhere, and one that is missing, are put right by
+        // the next run, but not by a dry one.
+        let wrong = tracking(2).unwrap();
+        run(
+            "git",
+            &["symbolic-ref", "refs/spr/acme/widgets/pull/1", &wrong],
+            &local.repo,
+        );
+        run(
+            "git",
+            &["symbolic-ref", "-d", "refs/spr/acme/widgets/pull/2"],
+            &local.repo,
+        );
+        local.write("second", "amended");
+        local
+            .diff_with(
+                &gh,
+                &config,
+                &["--all", "-r", "trunk()..@", "--dry-run", "-m", "try"],
+            )
+            .await
+            .expect("the second dry run");
+        assert_eq!(local.recorded(1), Some(wrong));
+        assert_eq!(local.recorded(2), None);
+        local.amend(&gh, &config, "amend").await.expect("the push");
+        assert_eq!(local.recorded(1), tracking(1), "{strategy:?}");
+        assert_eq!(local.recorded(2), tracking(2), "{strategy:?}");
+    }
+}
+
+/// A fork's branch only shares its name with the one here.
+#[tokio::test]
+async fn the_branch_of_a_fork_is_not_recorded() {
+    let local = Local::new();
+    let config = local.config(BaseStrategy::LinearRebase, StackDisplay::None);
+    let gh = local.github(&config);
+    local.stack(&["first"]);
+    local.diff(&gh, &config).await.expect("the push");
+    run(
+        "git",
+        &["symbolic-ref", "-d", "refs/spr/acme/widgets/pull/1"],
+        &local.repo,
+    );
+
+    gh.state.borrow_mut().pull_requests[0].is_cross_repository = true;
+    local.write("first", "amended");
+    local.amend(&gh, &config, "amend").await.expect("the push");
+    assert_eq!(local.recorded(1), None);
+}
+
+/// The pull request is what was asked for; the record is not worth its failure.
+#[tokio::test]
+async fn a_branch_that_cannot_be_recorded_does_not_fail_the_run() {
+    let local = Local::new();
+    let config = local.config(BaseStrategy::LinearRebase, StackDisplay::None);
+    let gh = local.github(&config);
+    let in_the_way = ["update-ref", "refs/spr/acme/widgets/pull", "HEAD"];
+    run("git", &in_the_way, &local.repo);
+    local.stack(&["first"]);
+    local.diff(&gh, &config).await.expect("the push");
+    assert_eq!(gh.head_of(1), format!("{BRANCH_PREFIX}first"));
+    local.assert_unknown(&config, 1);
+}
+
+#[tokio::test]
+async fn landing_and_closing_forget_the_branches_they_delete() {
+    let local = Local::new();
+    let config = local.config(BaseStrategy::LinearRebase, StackDisplay::None);
+    let gh = local.github(&config);
+    for title in ["landed", "closed", "open"] {
+        local.stack(&[title]);
+        local.diff(&gh, &config).await.expect("the push");
+    }
+
+    let landed = titled("landed");
+    local
+        .land(&gh, &config, &["-r", &landed])
+        .await
+        .expect("the land");
+    assert_eq!(local.recorded(1), None);
+    assert!(local.recorded(2).is_some());
+
+    let closed = titled("closed");
+    local
+        .close(&gh, &config, &["-r", &closed])
+        .await
+        .expect("the close");
+    assert_eq!(local.recorded(2), None);
+    assert!(local.recorded(3).is_some());
+}
+
+/// Workspaces and worktrees have refs of their own only for what they have
+/// checked out.
+#[tokio::test]
+async fn a_branch_recorded_from_another_workspace_is_recorded_for_all() {
+    let local = Local::new();
+    let config = local.config(BaseStrategy::LinearRebase, StackDisplay::None);
+    let gh = local.github(&config);
+    local.stack(&["first"]);
+    local.diff(&gh, &config).await.expect("the push");
+    let head = config.new_github_branch(&gh.head_of(1));
+    let outside = local.repo.parent().unwrap();
+    let workspace = outside.join("workspace");
+    local.run_jj(&["workspace", "add", workspace.to_str().unwrap()]);
+    let worktree = outside.join("worktree");
+    let add = ["worktree", "add", "--detach", worktree.to_str().unwrap()];
+    run("git", &add, &local.repo);
+
+    let from_workspace = Jujutsu::new(workspace).expect("a workspace").git_repo;
+    let from_worktree = git2::Repository::open(&worktree).expect("a worktree");
+    assert!(from_worktree.is_worktree());
+    for repo in [from_workspace, from_worktree] {
+        pull_links::remove(&repo, &config, 1);
+        assert_eq!(local.recorded(1), None);
+        pull_links::record(&repo, &config, &[(1, head.clone())]);
+        assert_eq!(local.codes(&gh, &config), [Code::Same]);
+        assert!(
+            local
+                .repo
+                .join(".git/refs/spr/acme/widgets/pull/1")
+                .is_file()
+        );
+    }
+}
+
+/// jj reads the refs of the repository it shares with git, and must not take
+/// these for bookmarks or push them.
+#[tokio::test]
+async fn jj_does_not_see_the_records() {
+    let local = Local::new();
+    let config = local.config(BaseStrategy::LinearRebase, StackDisplay::None);
+    let gh = local.github(&config);
+    local.stack(&["first"]);
+    local.diff(&gh, &config).await.expect("the push");
+    local.run_jj(&["git", "import"]);
+
+    let bookmarks = run("jj", &["bookmark", "list", "-a"], &local.repo);
+    assert!(!bookmarks.contains("pull/1"), "{bookmarks}");
+
+    // Nor does one that dangles stop anything.
+    local.prune(&gh.head_of(1));
+    local.run_jj(&["git", "fetch"]);
+    local.stack(&["second"]);
+    local.diff(&gh, &config).await.expect("the second push");
+    assert!(local.recorded(2).is_some());
+}
+
+/// The pull request above could not be moved off the branch, so the branch is
+/// kept, and so is the record of it.
+#[tokio::test]
+async fn a_branch_that_is_kept_stays_recorded() {
+    for command in ["land", "close"] {
+        let local = Local::new();
+        let config = local.config(BaseStrategy::LinearRebase, StackDisplay::None);
+        let gh = local.github(&config);
+        local.stack(&["first", "second"]);
+        local.diff(&gh, &config).await.expect("the push");
+        let recorded = local.recorded(1);
+        assert!(recorded.is_some());
+
+        gh.state.borrow_mut().refuses_retargets = true;
+        let first = titled("first");
+        match command {
+            "land" => local.land(&gh, &config, &["-r", &first]).await,
+            _ => local.close(&gh, &config, &["-r", &first]).await,
+        }
+        .unwrap_or_else(|error| panic!("{command}: {error}"));
+
+        assert_ne!(
+            gh.state.borrow().pull_requests[0].state,
+            PullRequestState::Open,
+            "{command}"
+        );
+        assert!(local.has_branch(&gh.head_of(1)), "{command}");
+        assert_eq!(local.recorded(1), recorded, "{command}");
+    }
+}
+
+/// Whether the branch is deleted here or was gone from the remote already.
+#[tokio::test]
+async fn cleaning_up_a_branch_forgets_it() {
+    let local = Local::new();
+    let config = local.config(BaseStrategy::LinearRebase, StackDisplay::None);
+    let gh = local.github(&config);
+    local.stack(&["first", "second", "third"]);
+    local.diff(&gh, &config).await.expect("the push");
+    let (here, gone, kept) = (gh.head_of(1), gh.head_of(2), gh.head_of(3));
+    let elsewhere = ["update-ref", "-d", &format!("refs/heads/{gone}")];
+    run("git", &elsewhere, &local.remote);
+
+    delete_branches(&local.jj(), &config, &[&here, &gone])
+        .await
+        .expect("the cleanup");
+    assert!(!local.has_branch(&here));
+    assert!(local.has_branch(&kept));
+    assert_eq!((local.recorded(1), local.recorded(2)), (None, None));
+    assert!(local.recorded(3).is_some());
+}
+
+impl FakeGitHub {
+    /// Answer GraphQL queries over HTTP with the pull requests as they are now,
+    /// and return where. The table's own columns are answered with nothing.
+    fn serve(&self) -> String {
+        use std::io::{BufRead, BufReader, Read, Write};
+
+        let nodes: Vec<serde_json::Value> = self
+            .state
+            .borrow()
+            .pull_requests
+            .iter()
+            .map(|pull_request| {
+                serde_json::json!({
+                    "__typename": "PullRequest",
+                    "number": pull_request.number,
+                    "title": pull_request.title,
+                    "url": self.config.pull_request_url(pull_request.number),
+                    "headRefOid": self.tip(&pull_request.head).to_string(),
+                    "baseRefOid": self.tip(&pull_request.base).to_string(),
+                    "baseRefName": pull_request.base,
+                    "headRefName": pull_request.head,
+                    "isCrossRepository": pull_request.is_cross_repository,
+                    "reviewDecision": null,
+                    "stackEntry": null,
+                    "reviews": null,
+                })
+            })
+            .collect();
+        let found = serde_json::json!({"data": {"search": {
+            "pageInfo": {"hasNextPage": false, "endCursor": null},
+            "nodes": nodes,
+        }}});
+        let nothing = serde_json::json!({"data": {"repository": null}});
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("a port");
+        let address = listener.local_addr().expect("its address");
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let mut stream = stream.expect("a connection");
+                let mut request = BufReader::new(stream.try_clone().expect("the stream"));
+                let mut length = 0;
+                loop {
+                    let mut line = String::new();
+                    request.read_line(&mut line).expect("a header");
+                    let line = line.trim().to_lowercase();
+                    if line.is_empty() {
+                        break;
+                    }
+                    if let Some(value) = line.strip_prefix("content-length:") {
+                        length = value.trim().parse().expect("a length");
+                    }
+                }
+                let mut body = vec![0; length];
+                request.read_exact(&mut body).expect("the query");
+                let query: serde_json::Value = serde_json::from_slice(&body).expect("JSON");
+                let answer = match query["operationName"].as_str() {
+                    Some("SearchQuery") => &found,
+                    _ => &nothing,
+                }
+                .to_string();
+                write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\n\
+                     content-length: {}\r\nconnection: close\r\n\r\n{answer}",
+                    answer.len()
+                )
+                .expect("the answer");
+            }
+        });
+
+        format!("http://{address}/graphql")
+    }
+}
+
+impl Local {
+    /// Run `jj spr list`, with GitHub answering as `gh` is now.
+    async fn list(&self, gh: &FakeGitHub, config: &Config, args: &[&str]) -> Result<()> {
+        use clap::Parser;
+
+        let mut argv = vec!["list"];
+        argv.extend_from_slice(args);
+        let github = GraphQl {
+            client: reqwest::Client::builder()
+                .no_proxy()
+                .build()
+                .expect("a client"),
+            endpoint: gh.serve(),
+        };
+
+        list_from(
+            &github,
+            ListOptions::try_parse_from(argv).expect("the options should parse"),
+            &self.jj(),
+            config,
+        )
+        .await
+    }
+}
+
+/// `list` is where a repository learns the branches it did not push itself, and
+/// drops the ones that are gone, whatever it is asked to print.
+#[tokio::test]
+async fn listing_records_the_branches_github_names() {
+    for format in ["table", "json", "slack"] {
+        let local = Local::new();
+        let config = local.config(BaseStrategy::LinearRebase, StackDisplay::None);
+        let gh = local.github(&config);
+        local.stack(&["first", "second", "third", "fourth"]);
+        local.diff(&gh, &config).await.expect("the push");
+        let recorded = |number| local.recorded(number);
+        let right = [recorded(1), recorded(2)];
+
+        // One is missing, one points elsewhere, one is a fork's, one has no local
+        // change, and one is for a branch that is gone.
+        let link = |args: &[&str]| run("git", &[&["symbolic-ref"], args].concat(), &local.repo);
+        let name = |number: u64| format!("refs/spr/acme/widgets/pull/{number}");
+        link(&["-d", &name(1)]);
+        link(&[&name(2), right[0].as_ref().unwrap()]);
+        link(&["-d", &name(3)]);
+        gh.state.borrow_mut().pull_requests[2].is_cross_repository = true;
+        link(&["-d", &name(4)]);
+        local.run_jj(&["abandon", &titled("fourth")]);
+        link(&[&name(99), "refs/remotes/origin/gone"]);
+
+        local
+            .list(&gh, &config, &["--format", format])
+            .await
+            .expect("the listing");
+        assert_eq!([recorded(1), recorded(2)], right, "{format}");
+        assert_eq!(
+            [recorded(3), recorded(4), recorded(99)],
+            [None, None, None],
+            "{format}"
+        );
+        assert_eq!(local.states_offline(&config)[&2].code, Code::Same);
+        local.assert_unknown(&config, 3);
+    }
+}
+
+/// The listing is what was asked for, and is given all the same.
+#[tokio::test]
+async fn a_listing_that_cannot_record_a_branch_still_succeeds() {
+    let local = Local::new();
+    let config = local.config(BaseStrategy::LinearRebase, StackDisplay::None);
+    let gh = local.github(&config);
+    local.stack(&["first"]);
+    local.diff(&gh, &config).await.expect("the push");
+    pull_links::remove(&local.jj().git_repo, &config, 1);
+    let directory = local.repo.join(".git/refs/spr/acme/widgets/pull");
+    std::fs::create_dir_all(&directory).expect("the directory");
+    std::fs::write(directory.join("1.lock"), "").expect("the lock");
+
+    local
+        .list(&gh, &config, &["--format", "json"])
+        .await
+        .expect("the listing");
+    assert_eq!(local.recorded(1), None);
+}
+
+/// The pull request that has a reused branch now can be one no local change
+/// names, and the old one's record is no less wrong for that.
+#[tokio::test]
+async fn listing_drops_the_record_of_a_branch_that_is_another_pull_requests() {
+    let local = Local::new();
+    let config = local.config(BaseStrategy::LinearRebase, StackDisplay::None);
+    let gh = local.github(&config);
+    local.stack(&["first"]);
+    local.diff(&gh, &config).await.expect("the push");
+    local.stack(&["second"]);
+    local.diff(&gh, &config).await.expect("the second push");
+    local.run_jj(&["abandon", &titled("second")]);
+    {
+        let pull_requests = &mut gh.state.borrow_mut().pull_requests;
+        pull_requests[1].head = pull_requests[0].head.clone();
+        pull_requests.remove(0);
+    }
+
+    local.list(&gh, &config, &[]).await.expect("the listing");
+    assert_eq!(local.recorded(1), None);
+    local.assert_unknown(&config, 1);
+}
+
+/// What `list` prints is for a program to read. Another test is run as a
+/// process of its own, to see where its warning goes.
+#[test]
+fn a_warning_about_a_record_is_not_part_of_the_listing() {
+    let out = Command::new(std::env::current_exe().expect("this program"))
+        .args([
+            "--exact",
+            "a_listing_that_cannot_record_a_branch_still_succeeds",
+            "--nocapture",
+        ])
+        .output()
+        .expect("the test");
+    let (stdout, stderr) = (
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr),
+    );
+    assert!(out.status.success(), "{stderr}");
+    let warning = "warning: could not record the branch of pull request #1";
+    assert!(stderr.contains(warning), "{stderr}");
+    assert!(!stdout.contains("warning:"), "{stdout}");
+    assert!(
+        stdout
+            .lines()
+            .any(|line| serde_json::from_str::<serde_json::Value>(line)
+                .is_ok_and(|listing| listing["pull_requests"][0]["number"] == 1)),
+        "{stdout}"
     );
 }

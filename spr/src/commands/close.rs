@@ -16,6 +16,7 @@ use crate::{
         DissolveReason, StackSession, dissolve_stacks_holding, left_unstacked_by_a_close,
     },
     output::{output, write_commit_title},
+    pull_links,
     stacked::{
         base_branch_is_ours, may_delete_base_branch, retarget_stacked_pull_requests,
         spawn_branch_deletion, spawn_head_branch_deletion,
@@ -292,6 +293,7 @@ async fn close_impl(
     // in which case it's gone already and this command fails.
     if let Some(mut proc) = remove_old_branch_child_process {
         proc.wait().await?;
+        pull_links::remove(&jj.git_repo, config, pull_request_number);
     }
     if let Some(mut proc) = remove_old_base_branch_child_process {
         proc.wait().await?;

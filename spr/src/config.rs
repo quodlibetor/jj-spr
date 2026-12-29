@@ -575,7 +575,7 @@ pub fn get_auth_token_with_source(git_config: &git2::Config) -> Option<AuthToken
 pub fn get_config_value(key: &str, git_config: &git2::Config) -> Option<String> {
     // Try jj config first
     if let Ok(output) = std::process::Command::new("jj")
-        .args(["config", "get", key])
+        .args(["--ignore-working-copy", "config", "get", key])
         .output()
         && output.status.success()
         && let Ok(value) = String::from_utf8(output.stdout)
@@ -593,7 +593,7 @@ pub fn get_config_value(key: &str, git_config: &git2::Config) -> Option<String> 
 pub fn get_config_bool(key: &str, git_config: &git2::Config) -> Option<bool> {
     // Try jj config first
     if let Ok(output) = std::process::Command::new("jj")
-        .args(["config", "get", key])
+        .args(["--ignore-working-copy", "config", "get", key])
         .output()
         && output.status.success()
         && let Ok(value) = String::from_utf8(output.stdout)

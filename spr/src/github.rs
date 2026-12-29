@@ -52,6 +52,9 @@ pub struct PullRequest {
     pub sections: MessageSectionsMap,
     pub base: GitHubBranch,
     pub head: GitHubBranch,
+    /// Whether the head branch is in a fork, where [`PullRequest::head`] names a
+    /// branch of the configured repository that is not the pull request's.
+    pub is_cross_repository: bool,
     pub base_oid: git2::Oid,
     pub head_oid: git2::Oid,
     pub merge_commit: Option<git2::Oid>,
@@ -1029,6 +1032,7 @@ impl GitHub {
             sections,
             base,
             head,
+            is_cross_repository: pr.is_cross_repository,
             base_oid,
             head_oid,
             reviewers,
@@ -2091,6 +2095,7 @@ mod tests {
             sections: parse_message(body, MessageSection::Summary),
             base: GitHubBranch::new_from_branch_name("main", "origin", "main"),
             head: GitHubBranch::new_from_branch_name("spr/a-title", "origin", "main"),
+            is_cross_repository: false,
             base_oid: git2::Oid::ZERO_SHA1,
             head_oid: git2::Oid::ZERO_SHA1,
             merge_commit: None,
